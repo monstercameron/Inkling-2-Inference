@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "scripts": {
+    "test:ui": "node tests/test_stream_ui.cjs && node tests/test_browser_loop.cjs && node tests/test_loading_ui.cjs"
+  },
+  "devDependencies": {
+    "fake-indexeddb": "6.2.8",
+    "jsdom": "31.0.1"
+  }
+}

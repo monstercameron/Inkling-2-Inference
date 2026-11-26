@@ -1,0 +1,163 @@
+import asyncio
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from inkling_server.errors import ModelLoadCancelled
+from inkling_server.service import ModelService
+
+
+class FakeEngine:
+    def __init__(self, settings):
+        self.settings = settings
+        self.last_metrics = None
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def memory_stats(self):
+        return None
+
+    def generate(self, messages, options, emit, cancel):
+        self.started.set()
+        self.release.wait(5)
+        emit("done")
+        return {"finish_reason": "stop"}
+
+
+class ServiceConcurrencyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_generation_settings_can_change_during_generation(self):
+        service = ModelService()
+        with tempfile.TemporaryDirectory() as directory:
+            service.settings_path = Path(directory) / "settings.json"
+            engine = FakeEngine(service.settings.load.model_copy(deep=True))
+            service.engine = engine
+            service.state = "loaded"
+
+            async def generate():
+                return [event async for event in service.stream([], {})]
+
+            task = asyncio.create_task(generate())
+            await asyncio.to_thread(engine.started.wait, 5)
+            updated = service.settings.model_copy(deep=True)
+            updated.generation.max_tokens = 123
+            result = await asyncio.wait_for(service.update_settings(updated), 1)
+            self.assertEqual(result["settings"]["generation"]["max_tokens"], 123)
+            engine.release.set()
+            events = await task
+            self.assertEqual([event.kind for event in events], ["token", "done"])
+
+    async def test_closing_stream_cancels_generation_and_releases_lock(self):
+        service = ModelService()
+
+        class CancellableEngine(FakeEngine):
+            def generate(self, messages, options, emit, cancel):
+                emit("first")
+                cancel.wait(5)
+                self.started.set()
+                return {"finish_reason": "stop"}
+
+        engine = CancellableEngine(service.settings.load.model_copy(deep=True))
+        service.engine = engine
+        service.state = "loaded"
+        stream = service.stream([], {})
+        first = await asyncio.wait_for(anext(stream), 2)
+        self.assertEqual(first.data, "first")
+        await asyncio.wait_for(stream.aclose(), 2)
+        self.assertTrue(engine.started.is_set())
+        self.assertFalse(service._lock.locked())
+
+    async def test_unload_cancels_active_generation(self):
+        service = ModelService()
+
+        class CancellableEngine(FakeEngine):
+            def __init__(self, settings):
+                super().__init__(settings)
+                self.unloaded = False
+
+            def generate(self, messages, options, emit, cancel):
+                self.started.set()
+                cancel.wait(5)
+                return {"finish_reason": "stop"}
+
+            def unload(self):
+                self.unloaded = True
+
+        engine = CancellableEngine(service.settings.load.model_copy(deep=True))
+        service.engine = engine
+        service.state = "loaded"
+
+        async def generate():
+            return [event async for event in service.stream([], {})]
+
+        task = asyncio.create_task(generate())
+        self.assertTrue(await asyncio.to_thread(engine.started.wait, 2))
+        result = await asyncio.wait_for(service.unload(), 2)
+        self.assertEqual(result["state"], "unloaded")
+        self.assertTrue(engine.unloaded)
+        self.assertEqual([event.kind for event in await task], ["done"])
+
+    async def test_unload_cancels_model_load(self):
+        service = ModelService()
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        class LoadingEngine:
+            def __init__(self, settings):
+                self.settings = settings
+
+            def load(self, cancel):
+                self.on_load_progress({"stage": "Loading text weights", "percent": 27.5})
+                started.set()
+                if cancel.wait(5):
+                    cancelled.set()
+                    raise ModelLoadCancelled()
+
+            def unload(self):
+                pass
+
+        with patch.dict("sys.modules", {"inkling_server.engine": types.SimpleNamespace(InklingEngine=LoadingEngine)}):
+            load_task = asyncio.create_task(service.load())
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            self.assertEqual(service.status()["load_progress"], {"stage": "Loading text weights", "percent": 27.5})
+            result = await asyncio.wait_for(service.unload(), 2)
+            await load_task
+
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(result["state"], "unloaded")
+        self.assertIsNone(result["load_progress"])
+        self.assertIsNone(service.engine)
+
+    async def test_cancelled_load_request_cleans_up_worker(self):
+        service = ModelService()
+        started = threading.Event()
+        cleaned = threading.Event()
+
+        class LoadingEngine:
+            def __init__(self, settings):
+                self.settings = settings
+
+            def load(self, cancel):
+                started.set()
+                cancel.wait(5)
+                raise ModelLoadCancelled()
+
+            def unload(self):
+                cleaned.set()
+
+        with patch.dict("sys.modules", {"inkling_server.engine": types.SimpleNamespace(InklingEngine=LoadingEngine)}):
+            task = asyncio.create_task(service.load())
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+
+        self.assertTrue(cleaned.is_set())
+        self.assertEqual(service.state, "unloaded")
+        self.assertIsNone(service.engine)
+
+
+if __name__ == "__main__":
+    unittest.main()

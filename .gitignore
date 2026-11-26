@@ -1,0 +1,26 @@
+# Local runtimes and dependency installs
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Local settings, caches, and generated output
+settings.json
+settings.json.tmp
+logs/
+assets/**/.cache/
+*.log
+
+# Model weights are referenced from the user's model folder
+*.gguf
+*.safetensors
+*.pt
+*.pth
+
+# Editor and operating system files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
