@@ -149,6 +149,7 @@ func NewMockBackend() *MockBackend {
 	mux.HandleFunc("/api/applets/tools", m.handleStaticTools("applet_presets_list", "applet_preset_source", "applet_action_register", "applet_action_run", "applet_action_list", "applet_action_delete"))
 	mux.HandleFunc("/api/applets/preset/", m.handleAppletPreset)
 	mux.HandleFunc("/api/voice/tools", m.handleStaticTools("voice_list", "voice_set"))
+	mux.HandleFunc("/api/extensions/tools", m.handleStaticTools())
 	mux.HandleFunc("/api/search/tools", m.handleStaticTools("web_search"))
 	mux.HandleFunc("/api/search/call", m.handleSearchCall)
 	mux.HandleFunc("/api/mcp/tools", m.handleStaticTools("mcp_ping"))

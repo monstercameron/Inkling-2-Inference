@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .errors import error_message
 from .diagnostics import RequestDiagnostics, capture_application_logs, record
 from .decision import DecisionRequest, DecisionService
+from .extensions import FeaturePlugin, ModelAdapter, SkillDefinition, ToolGroup, registry
 from .tool_router import format_routing_guidance, route_tools_with_decision
 from .thinking_cues import ThinkingCueSelector
 from .service import ModelService
@@ -64,15 +65,64 @@ stats_tracker = PromptStatsTracker(
 voice_manager = VoiceManager(lambda: service.settings.voice)
 thinking_cue_selector = ThinkingCueSelector()
 search_manager = SearchManager(lambda: service.settings.search)
+PLUGINS_DIR = Path(__file__).resolve().parent.parent / "plugins"
+
+
+def _register_builtin_extensions() -> None:
+    """Register Inkling Studio's built-in model adapter and tool groups in the universal registry."""
+    if not registry.has_model(MODEL_ID):
+        registry.register_model(
+            ModelAdapter(
+                id=MODEL_ID,
+                label="Inkling 2 Mini (Blackwell NVFP4/MXFP8)",
+                loader=ModelService._load_engine,
+                owned_by="local",
+                description="Native NVFP4/MXFP8 PyTorch + Triton inference engine for thinkingmachines/Inkling-2-Mini.",
+                capabilities={
+                    "vision": True,
+                    "reasoning": True,
+                    "tools": True,
+                    "structured_json": True,
+                    "streaming": True,
+                },
+                default=True,
+                source="builtin",
+            )
+        )
+
+    builtins: list[ToolGroup] = [
+        ToolGroup(id="memory", label="Memory", tools=MEMORY_TOOLS, handler=memory_store.call_tool, description="Durable user preferences and profile notes.", source="builtin"),
+        ToolGroup(id="journal", label="Journal", tools=JOURNAL_TOOLS, handler=journal_store.call_tool, description="Personal journal entries and reflections.", source="builtin"),
+        ToolGroup(id="notepad", label="Notepad", tools=NOTEPAD_TOOLS, handler=notepad_store.call_tool, description="General scratchpads, lists, and reference notes.", source="builtin"),
+        ToolGroup(id="stats", label="Prompt Stats", tools=STATS_TOOLS, handler=stats_tracker.call_tool, description="User mood, curiosity, urgency, and time-of-day trend analytics.", source="builtin"),
+        ToolGroup(id="math", label="Code Math Engine", tools=MATH_TOOLS, handler=call_math_tool, description="Exact calculator, 25 equations, and isolated Python math sandbox.", source="builtin"),
+        ToolGroup(id="fs", label="Local Filesystem", tools=FS_TOOLS, handler=call_fs_tool, description="Read-only local directory listing, search, and file reads.", laptop_only=True, source="builtin"),
+        ToolGroup(id="search", label="Web Search", tools=SEARCH_TOOLS, handler=search_manager.call_tool, description="Live web search and SSRF-safe web_fetch.", source="builtin"),
+        ToolGroup(id="applets", label="Applets & Actions", tools=APPLET_TOOLS, handler=lambda n, a: call_applet_tool(n, a, action_store=applet_action_store), description="Prebuilt interactive widgets and programmable local/LAN hardware actions.", source="builtin"),
+        ToolGroup(id="notify", label="Notifications", tools=NOTIFY_TOOLS, handler=lambda n, a: {"ok": True, "client_handled": True, "name": n}, description="Client-scheduled thread reminders and alerts.", parallel_safe=False, source="builtin"),
+        ToolGroup(id="browser", label="Browser", tools=BROWSER_TOOLS, handler=lambda n, a: browser.call("action", n, a), description="Playwright Edge interactive browser automation.", parallel_safe=False, laptop_only=True, source="builtin"),
+        ToolGroup(id="voice", label="Voice Control", tools=VOICE_TOOLS, handler=lambda n, a: voice_manager.list_voices(engine=a.get("engine")) if n == "voice_list" else {"ok": True, **voice_manager.resolve_voice_change(engine=a.get("engine"), voice=a.get("voice"), speed=a.get("speed"))}, description="Inspect and switch local TTS engine, voice, and speed.", parallel_safe=False, source="builtin"),
+    ]
+    for grp in builtins:
+        if registry.get_tool_group(grp.id) is None:
+            registry.register_tool_group(grp)
+
+
+_register_builtin_extensions()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     record("INFO", "backend", "service.starting", "Starting backend services.")
     stats_tracker.start()
+    discovered = registry.discover_plugins(PLUGINS_DIR, fastapi_app=app)
+    if discovered:
+        record("INFO", "extensions", "plugins.loaded", f"Loaded {len(discovered)} drop-in plugin(s): {', '.join(discovered)}.")
+    await registry.startup_features()
     if service.settings.mcp_servers:
         await mcp_manager.sync(service.settings.mcp_servers)
     yield
+    await registry.shutdown_features()
     await stats_tracker.stop()
     thread_store.close()
     search_manager.close()
@@ -414,6 +464,29 @@ class SearchToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class ModelLoadRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model: str | None = Field(default=None, max_length=128)
+
+
+class ExtensionToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    group: str | None = Field(default=None, max_length=64)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExtensionSkillPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    instructions: str = Field(min_length=1, max_length=20000)
+    description: str = Field(default="", max_length=500)
+    group: str | None = Field(default=None, max_length=64)
+    system_prompt: str | None = Field(default=None, max_length=10000)
+    modes: list[Literal["all", "dialog", "standard"]] = Field(default_factory=lambda: ["all"])
+    enabled: bool = True
+
+
 def api_error(error: Exception, status: int = 400):
     raise HTTPException(status_code=status, detail=error_message(error)) from error
 
@@ -502,6 +575,8 @@ def _with_capabilities(data: dict[str, Any]) -> dict[str, Any]:
     data["math"] = {"available": True, "tool_count": len(MATH_TOOLS), "equation_count": len(EQUATION_LIBRARY)}
     data["voice"] = voice_manager.status()
     data["search"] = search_manager.status()
+    data["extensions"] = registry.status()
+    data["models"] = [m.to_metadata() for m in registry.list_models()]
     data["embedded_host"] = os.environ.get("INKLING_EMBEDDED_PYTHON") == "1"
     data["lan_urls"] = [f"http://{ip}:8297" for ip in _lan_ipv4_addresses()]
     return data
@@ -1162,15 +1237,112 @@ async def decision_unload(request: Request):
 
 
 @app.post("/api/model/load")
-async def load(request: Request):
+async def load(request: Request, payload: ModelLoadRequest | None = None):
     check_local_origin(request)
     try:
-        loaded = await service.load()
+        model_id = payload.model if payload is not None else None
+        loaded = await (service.load(model_id=model_id) if model_id is not None else service.load())
         if service.settings.generation.tool_routing:
             decision_service.start_background_warm()
         return _with_capabilities(loaded)
     except Exception as exc:
         api_error(exc)
+
+
+@app.get("/api/extensions/catalog")
+async def extensions_catalog():
+    return {
+        "ok": True,
+        "status": registry.status(),
+        **registry.catalog(),
+    }
+
+
+@app.get("/api/extensions/tools")
+async def extensions_tools(include_builtin: bool = False, remote: bool = False):
+    tools = registry.list_tools(
+        include_builtin=include_builtin,
+        include_laptop_only=not remote,
+    )
+    groups = [
+        g.to_metadata()
+        for g in registry.list_tool_groups(include_builtin=include_builtin, enabled_only=True)
+        if (not remote or not g.laptop_only)
+    ]
+    return {"tools": tools, "groups": groups}
+
+
+@app.post("/api/extensions/call")
+async def extensions_call(call: ExtensionToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await registry.call_tool(call.name, call.arguments, group_id=call.group)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/extensions/groups/{group_id}/tools")
+async def extensions_group_tools(group_id: str):
+    grp = registry.get_tool_group(group_id)
+    if grp is None or not grp.enabled:
+        raise HTTPException(status_code=404, detail=f"Unknown tool group: {group_id}")
+    return {"group": grp.to_metadata(), "tools": grp.tools}
+
+
+@app.post("/api/extensions/groups/{group_id}/call")
+async def extensions_group_call(group_id: str, call: ExtensionToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await registry.call_tool(call.name, call.arguments, group_id=group_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/extensions/skills")
+async def extensions_skills_list():
+    return {"skills": [s.to_dict() for s in registry.list_skills(enabled_only=False)]}
+
+
+@app.post("/api/extensions/skills")
+async def extensions_skills_register(payload: ExtensionSkillPayload, request: Request):
+    check_local_origin(request)
+    try:
+        skill = registry.register_skill(
+            SkillDefinition(
+                name=payload.name,
+                instructions=payload.instructions,
+                description=payload.description,
+                group=payload.group,
+                system_prompt=payload.system_prompt,
+                modes=tuple(payload.modes or ("all",)),
+                enabled=payload.enabled,
+                source="runtime",
+            )
+        )
+        return {"ok": True, "skill": skill.to_dict()}
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/extensions/skills/{name}")
+async def extensions_skills_delete(name: str, request: Request):
+    check_local_origin(request)
+    if not registry.unregister_skill(name):
+        raise HTTPException(status_code=404, detail=f"Unknown skill: {name}")
+    return {"ok": True, "deleted": name}
+
+
+@app.get("/api/extensions/models")
+async def extensions_models_list():
+    return {
+        "active_model": getattr(service, "active_model_id", None) or registry.default_model_id(),
+        "default_model": registry.default_model_id(),
+        "models": [m.to_metadata() for m in registry.list_models()],
+    }
 
 
 @app.post("/api/model/unload")
@@ -1554,11 +1726,16 @@ async def openai_audio_speech(payload: OpenAiSpeechRequest):
 
 @app.get("/v1/models")
 async def models():
-    return {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "local"}]}
+    adapters = registry.list_models()
+    data = [m.to_openai_model() for m in adapters] if adapters else [{"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "local"}]
+    return {"object": "list", "data": data}
 
 
 @app.get("/v1/models/{model_id}")
 async def model_detail(model_id: str):
+    adapter = registry.get_model(model_id)
+    if adapter is not None:
+        return adapter.to_openai_model()
     if model_id != MODEL_ID:
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
     return {"id": MODEL_ID, "object": "model", "created": 0, "owned_by": "local"}
@@ -1566,10 +1743,11 @@ async def model_detail(model_id: str):
 
 @app.post("/v1/chat/completions")
 async def chat(request: ChatRequest):
-    if request.model != MODEL_ID:
+    if request.model != MODEL_ID and not registry.has_model(request.model):
         raise HTTPException(status_code=404, detail=f"Unknown model: {request.model}")
     if service.state != "loaded":
         raise HTTPException(status_code=409, detail="Load the model before generating a response.")
+    response_model_id = request.model
     options = service.settings.generation.model_dump()
     options.pop("system_prompt", None)
     tool_routing_enabled = bool(options.pop("tool_routing", True))
@@ -1657,8 +1835,25 @@ async def chat(request: ChatRequest):
             stats_tracker.enqueue(sample)
     if request.parallel_tool_calls is False and options["tools"]:
         instructions.append("Call no more than one function in this response.")
+    # Merge client-supplied skills with any registered plugin/runtime skills from ExtensionRegistry.
+    merged_skills: list[tuple[str, str]] = []
+    seen_skill_names: set[str] = set()
     if request.skills:
-        skill_text = "\n\n".join(f"Skill: {skill.name}\n{skill.instructions}" for skill in request.skills)
+        for skill in request.skills:
+            merged_skills.append((skill.name, skill.instructions))
+            seen_skill_names.add(skill.name)
+    is_dialog_req = any(
+        (m.get("role") == "system" and "SPOKEN DIALOG MODE" in str(m.get("content") or ""))
+        for m in messages
+    )
+    for reg_skill in registry.list_skills(enabled_only=True, dialog_mode=is_dialog_req):
+        if reg_skill.system_prompt:
+            instructions.append(reg_skill.system_prompt)
+        if reg_skill.name not in seen_skill_names:
+            merged_skills.append((reg_skill.name, reg_skill.instructions))
+            seen_skill_names.add(reg_skill.name)
+    if merged_skills:
+        skill_text = "\n\n".join(f"Skill: {sname}\n{sinst}" for sname, sinst in merged_skills)
         instructions.append("Use these client-provided skill instructions when relevant:\n\n" + skill_text)
     if instructions:
         # Place auxiliary guidance/skills AFTER any leading client system messages so the
@@ -1676,13 +1871,13 @@ async def chat(request: ChatRequest):
     created = int(time.time())
 
     def chunk(delta, finish_reason=None):
-        return {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+        return {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": response_model_id,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
     if request.stream:
         sse_head = (
             f'data: {{"id":{json.dumps(completion_id)},"object":"chat.completion.chunk",'
-            f'"created":{created},"model":"{MODEL_ID}","choices":[{{"index":0,"delta":'
+            f'"created":{created},"model":{json.dumps(response_model_id)},"choices":[{{"index":0,"delta":'
         ).encode("utf-8")
         sse_tail = b',"finish_reason":null}]}\n\n'
         sse_role_chunk = sse_head + b'{"role":"assistant","content":""}' + sse_tail
@@ -1713,7 +1908,7 @@ async def chat(request: ChatRequest):
                         yield b"data: " + json.dumps(final_chunk).encode("utf-8") + b"\n\n"
                         if request.stream_options and request.stream_options.get("include_usage"):
                             usage = {"id": completion_id, "object": "chat.completion.chunk", "created": created,
-                                     "model": MODEL_ID, "choices": [], "usage": event.data.get("usage", {})}
+                                     "model": response_model_id, "choices": [], "usage": event.data.get("usage", {})}
                             yield b"data: " + json.dumps(usage).encode("utf-8") + b"\n\n"
             except RuntimeError as exc:
                 record("ERROR", "inference", "stream.failed", "Chat stream ended before completion.", error=exc)
@@ -1756,7 +1951,7 @@ async def chat(request: ChatRequest):
         message["reasoning_content"] = reasoning_text
     if calls:
         message["tool_calls"] = calls
-    payload = {"id": completion_id, "object": "chat.completion", "created": created, "model": MODEL_ID,
+    payload = {"id": completion_id, "object": "chat.completion", "created": created, "model": response_model_id,
                "choices": [{"index": 0, "message": message,
                             "finish_reason": result.get("finish_reason", "stop")}],
                "usage": result.get("usage", {})}

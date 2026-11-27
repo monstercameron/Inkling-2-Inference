@@ -13,7 +13,7 @@
 [![Hardware](https://img.shields.io/badge/Blackwell%20NVFP4%20%2F%20MXFP8-76B900?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[**Quick Start**](#-quick-start) · [**Single-EXE Runtime**](#-single-exe-runtime) · [**Benchmarks**](#-benchmarks) · [**Capabilities**](#-capabilities) · [**Architecture**](#-architecture) · [**API & MCP**](#-api-opencode--mcp) · [**GitHub Pages Docs**](docs/index.html)
+[**Quick Start**](#-quick-start) · [**Single-EXE Runtime**](#-single-exe-runtime) · [**Benchmarks**](#-benchmarks) · [**Capabilities**](#-capabilities) · [**Extending / Plugins**](docs/extending.md) · [**Architecture**](#-architecture) · [**API & MCP**](#-api-opencode--mcp) · [**GitHub Pages Docs**](docs/index.html)
 
 </div>
 
@@ -252,6 +252,7 @@ Runtime settings live in gitignored `settings.json` (template: [`settings.exampl
 
 - **LAN access**: Listens on `:8298` (GWC Web UI) and `:8297` (API/MCP) with private-LAN/loopback CSRF origin checks (`403` on foreign origins). Run `.\allow_lan_firewall.ps1` once as Administrator if Windows Defender Firewall blocks LAN devices. See [`SECURITY.md`](SECURITY.md).
 - **Diagnostics & Recovery**: Query structured operational logs with `python -m inkling_server.maintenance logs --level ERROR --limit 20` or trigger verified recovery via `python -m inkling_server.maintenance recover --wait`.
+- Run `python -m benchmarks.gwc` to profile Studio and mobile rendering. The command records native render timings and allocations, sampled view hotspots, shared chat algorithm timings, and browser composer latency under one request ID. Use `python -m inkling_server.maintenance logs --component frontend --event render.algorithm` to compare algorithm runs. The transcript lookup benchmark reuses its index between measurements, as the client does between layout changes.
 
 ---
 

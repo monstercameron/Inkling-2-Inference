@@ -182,7 +182,7 @@ func proxied(method, path string) bool {
 	}
 	// Feature APIs the phone app uses directly beyond tool calls.
 	switch group {
-	case "memory", "journal", "notepad", "voice", "threads":
+	case "memory", "journal", "notepad", "voice", "threads", "extensions":
 		return true
 	case "applets":
 		if method == http.MethodGet {

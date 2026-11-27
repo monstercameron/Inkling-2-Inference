@@ -125,6 +125,7 @@ jobs:
           tests.test_api
           tests.test_voice
           tests.test_thinking_cues
+          tests.test_extensions
           tests.test_tool_router
           tests.test_mcp
           tests.test_search

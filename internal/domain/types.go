@@ -162,8 +162,28 @@ type ToolCountBlock struct {
 	ToolCount int `json:"tool_count"`
 }
 
+type ExtensionStatus struct {
+	Available    bool   `json:"available"`
+	ToolCount    int    `json:"tool_count"`
+	SkillCount   int    `json:"skill_count"`
+	ModelCount   int    `json:"model_count"`
+	DefaultModel string `json:"default_model"`
+	FeatureCount int    `json:"feature_count"`
+}
+
+type ModelMetadata struct {
+	ID           string         `json:"id"`
+	Label        string         `json:"label"`
+	OwnedBy      string         `json:"owned_by"`
+	Description  string         `json:"description"`
+	Capabilities map[string]any `json:"capabilities"`
+	Default      bool           `json:"default"`
+	Source       string         `json:"source"`
+}
+
 type StudioStatus struct {
 	State          string             `json:"state"`
+	ActiveModel    string             `json:"active_model"`
 	Error          *string            `json:"error"`
 	Settings       *Settings          `json:"settings"`
 	GPUMemory      *GPUMemory         `json:"gpu_memory"`
@@ -173,6 +193,8 @@ type StudioStatus struct {
 	LANURLs        []string           `json:"lan_urls"`
 	Voice          VoiceStatus        `json:"voice"`
 	Search         SearchStatus       `json:"search"`
+	Extensions     ExtensionStatus    `json:"extensions"`
+	Models         []ModelMetadata    `json:"models"`
 	MCP            struct {
 		Servers   []McpServerState `json:"servers"`
 		ToolCount int              `json:"tool_count"`

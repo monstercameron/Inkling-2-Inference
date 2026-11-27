@@ -343,7 +343,7 @@ func (cr *ChatRunner) Run(
 			}
 			return nil
 		}
-		var browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools []map[string]any
+		var browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools, extTools []map[string]any
 		var wg sync.WaitGroup
 		fetchAsync := func(enabled bool, path string, cacheable bool, dst *[]map[string]any) {
 			if !enabled {
@@ -376,6 +376,7 @@ func (cr *ChatRunner) Run(
 		fetchAsync(st.Math.ToolCount > 0, "/api/math/tools", true, &mathTools)
 		fetchAsync(st.Voice.ToolCount > 0, "/api/voice/tools", true, &voiceTools)
 		fetchAsync(opts.SearchEnabled && st.Search.ToolCount > 0, "/api/search/tools", true, &searchTools)
+		fetchAsync(st.Extensions.ToolCount > 0, "/api/extensions/tools", false, &extTools)
 		wg.Wait()
 
 		nameSet := func(list []map[string]any) map[string]bool {
@@ -401,9 +402,10 @@ func (cr *ChatRunner) Run(
 		mathSet := nameSet(mathTools)
 		voiceSet := nameSet(voiceTools)
 		searchSet := nameSet(searchTools)
+		extSet := nameSet(extTools)
 
 		allTools := make([]map[string]any, 0)
-		for _, g := range [][]map[string]any{browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools} {
+		for _, g := range [][]map[string]any{browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools, extTools} {
 			allTools = append(allTools, g...)
 		}
 
@@ -459,8 +461,12 @@ func (cr *ChatRunner) Run(
 				len(mathTools) > 0,
 				len(voiceTools) > 0,
 			)
+			activeModel := strings.TrimSpace(st.ActiveModel)
+			if activeModel == "" {
+				activeModel = "inkling-2-mini"
+			}
 			body := map[string]any{
-				"model":            "inkling-2-mini",
+				"model":            activeModel,
 				"messages":         apiMsgs,
 				"stream":           true,
 				"reasoning_effort": opts.ReasoningEffort,
@@ -776,6 +782,11 @@ func (cr *ChatRunner) Run(
 					}
 				case appletSet[c.Function.Name]:
 					toolErr = httpJSON(http.MethodPost, "/api/applets/call", map[string]any{
+						"name":      c.Function.Name,
+						"arguments": args,
+					}, &result)
+				case extSet[c.Function.Name]:
+					toolErr = httpJSON(http.MethodPost, "/api/extensions/call", map[string]any{
 						"name":      c.Function.Name,
 						"arguments": args,
 					}, &result)

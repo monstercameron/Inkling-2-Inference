@@ -14,6 +14,7 @@ from typing import Any
 from .settings import Settings
 from .diagnostics import record
 from .errors import ModelLoadCancelled, error_message
+from .extensions import registry
 from .system_memory import system_memory
 
 
@@ -33,6 +34,7 @@ class ModelService:
         except FileNotFoundError:
             self.settings = Settings()
         self.engine = None
+        self.active_model_id: str | None = None
         self.state = "unloaded"
         self.error = None
         self._lock = asyncio.Lock()
@@ -90,6 +92,7 @@ class ModelService:
     def status(self) -> dict:
         return {
             "state": self.state,
+            "active_model": self.active_model_id or registry.default_model_id(),
             "error": self.error,
             "settings": self.settings.model_dump(),
             "loaded_settings": self.engine.settings.model_dump() if self.engine else None,
@@ -139,23 +142,28 @@ class ModelService:
                 self._store_settings(settings)
             return self.status()
 
-    async def load(self) -> dict:
+    async def load(self, model_id: str | None = None) -> dict:
         async with self._lock:
             if self.engine:
                 raise RuntimeError("Unload the current model before loading it again.")
-            record("INFO", "inference", "model.loading", "Loading the configured model.")
+            adapter = registry.get_model(model_id) if model_id is not None else None
+            if model_id is not None and adapter is None:
+                raise ValueError(f"Unknown model adapter: {model_id}")
+            target_model = adapter.id if adapter is not None else registry.default_model_id()
+            loader_fn = adapter.loader if adapter is not None else self._load_engine
+            record("INFO", "inference", "model.loading", f"Loading model '{target_model}'.")
             self.state = "loading"
             self.error = None
             cancel = threading.Event()
             self._load_cancel = cancel
-            self._load_progress = {"stage": "Starting model", "percent": None}
+            self._load_progress = {"stage": f"Starting {target_model}", "percent": None}
 
             def report(progress):
                 if not cancel.is_set() and self._load_cancel is cancel and self.state == "loading":
                     self._load_progress = dict(progress)
             try:
                 load_settings = self.settings.load.model_copy(deep=True)
-                worker = asyncio.ensure_future(self._run_on_gpu(self._load_engine, load_settings, cancel, report))
+                worker = asyncio.ensure_future(self._run_on_gpu(loader_fn, load_settings, cancel, report))
                 try:
                     engine = await asyncio.shield(worker)
                 except asyncio.CancelledError:
@@ -168,8 +176,9 @@ class ModelService:
                         await self._run_on_gpu(engine.unload)
                     self.state = "unloading" if self._unload_requests else "unloaded"
                     raise
-                record("INFO", "inference", "model.loaded", "Model load completed.")
+                record("INFO", "inference", "model.loaded", f"Model '{target_model}' load completed.")
                 self.engine = engine
+                self.active_model_id = target_model
                 self.state = "unloading" if self._unload_requests else "loaded"
             except ModelLoadCancelled:
                 self.state = "unloading" if self._unload_requests else "unloaded"
@@ -215,6 +224,7 @@ class ModelService:
                         self.error = str(exc)
                         raise
                 self.state = "unloaded"
+                self.active_model_id = None
                 self.error = None
                 return self.status()
         finally:
