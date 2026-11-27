@@ -1071,6 +1071,19 @@ async def chat(request: ChatRequest):
     return payload
 
 
+@app.get("/_gwc/runtime")
+async def gwc_runtime():
+    lan = [f"http://{ip}:8297" for ip in _lan_ipv4_addresses()]
+    return {
+        "mode": "web",
+        "tray_active": False,
+        "backend_url": "http://127.0.0.1:8297",
+        "mcp_url": "http://127.0.0.1:8297/mcp",
+        "lan_urls": lan,
+        "backend_lan_urls": lan,
+    }
+
+
 gwc_dist_dir = Path(__file__).resolve().parent.parent / "gwc_assets" / "dist"
 if gwc_dist_dir.exists():
     app.mount("/", StaticFiles(directory=gwc_dist_dir, html=True), name="gwc")

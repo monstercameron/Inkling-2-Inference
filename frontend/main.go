@@ -1066,7 +1066,7 @@ func App() ui.Node {
 				Div(
 					ClassStr("topbar-right"),
 					If(busyAction.Get() != "", Span(ClassStr("pill loading"), busyAction.Get())),
-					If(st.GPUMemory != nil, Span(ClassStr("pill"), fmt.Sprintf("%.1f/%.0f GiB", st.GPUMemory.AllocatedGiB, st.GPUMemory.DedicatedGiB))),
+					If(st.GPUMemory != nil, Span(ClassStr("pill"), fmt.Sprintf("%.1f/%.0f GiB", safeAlloc(st.GPUMemory), safeDed(st.GPUMemory)))),
 					Button(ClassStr(miniTabCls(activeView.Get() == "deck")), Type("button"), OnClick(func() {
 						if activeView.Get() == "deck" {
 							activeView.Set("chat")
