@@ -93,11 +93,15 @@ def map_safetensors_key(name: str) -> tuple[str, str] | None:
     if name in ("model.llm.middle_cycle_cross_pass_queries", "model.llm.middle_cycle_cross_pass_kv_queries"):
         return ("message_query", name)
     if name.startswith("model.llm.attn_res.attn_queries."):
-        idx = int(name.rsplit(".", 1)[1])
-        return ("text", f"model.layers.{idx + 1}.attention_input.query")
+        suffix = name.removeprefix("model.llm.attn_res.attn_queries.")
+        if not suffix.isdigit():
+            return None
+        return ("text", f"model.layers.{int(suffix) + 1}.attention_input.query")
     if name.startswith("model.llm.attn_res.mlp_queries."):
-        idx = int(name.rsplit(".", 1)[1])
-        return ("text", f"model.layers.{idx}.mlp_input.query")
+        suffix = name.removeprefix("model.llm.attn_res.mlp_queries.")
+        if not suffix.isdigit():
+            return None
+        return ("text", f"model.layers.{int(suffix)}.mlp_input.query")
     if name.startswith("model.llm.layers."):
         parts = name.split(".", 4)
         if len(parts) < 5:

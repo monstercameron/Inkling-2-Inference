@@ -194,6 +194,62 @@ func TestDiscoverRuntimeFromEnvAndBuildLoaderScript(t *testing.T) {
 	}
 }
 
+func TestParseSubcommandNegativeCases(t *testing.T) {
+	badArgs := [][]string{
+		nil,
+		{"InklingStudio.exe"},
+		{"InklingStudio.exe", "-c"},
+		{"InklingStudio.exe", "-m"},
+		{"InklingStudio.exe", "-I", "-u"},
+		{"InklingStudio.exe", "--unknown", "-c", "print(1)"},
+		{"InklingStudio.exe", "script.py", "-c", "print(1)"},
+	}
+	for _, args := range badArgs {
+		if spec, ok := ParseSubcommand(args); ok {
+			t.Errorf("ParseSubcommand(%v) unexpectedly matched: %+v", args, spec)
+		}
+	}
+}
+
+func TestDiscoverRuntimeFailsWithoutPython(t *testing.T) {
+	t.Setenv("INKLING_VENV", "")
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("INKLING_PYTHON_HOME", "")
+	t.Setenv("PYTHONHOME", "")
+	t.Setenv("PATH", "")
+
+	// Use an empty directory with no .venv/pyvenv.cfg.
+	if _, err := DiscoverRuntime(t.TempDir()); err == nil {
+		t.Fatal("expected DiscoverRuntime to return an error when no Python runtime is discoverable")
+	}
+}
+
+func TestRunSnippetReturnsErrorOnPythonExceptionOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("in-process CPython DLL host is Windows-only")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(filepath.Dir(cwd))
+	if _, err := DiscoverRuntime(root); err != nil {
+		t.Skipf("local Python runtime not found: %v", err)
+	}
+
+	// Syntax error and runtime exception must both return non-nil errors.
+	if err := RunSnippet(root, "def broken(:\n  pass"); err == nil {
+		t.Fatal("expected syntax error from RunSnippet")
+	}
+	if err := RunSnippet(root, "1 / 0"); err == nil {
+		t.Fatal("expected ZeroDivisionError from RunSnippet")
+	}
+	// Persistent CPython worker thread must remain healthy after exceptions.
+	if err := RunSnippet(root, "assert 2 + 2 == 4"); err != nil {
+		t.Fatalf("worker thread unhealthy after prior Python exceptions: %v", err)
+	}
+}
+
 func TestMain(m *testing.M) {
 	code := m.Run()
 	Shutdown()

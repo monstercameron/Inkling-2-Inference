@@ -141,6 +141,7 @@ jobs:
           tests.test_applet_actions
           tests.test_diagnostics
           tests.test_core_modules
+          tests.test_negative_paths
           tests.test_tool_protocol
           tests.test_service_concurrency
 

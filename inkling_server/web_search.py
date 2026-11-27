@@ -109,7 +109,8 @@ def _is_disallowed_ip(raw_ip: str) -> bool:
     if mapped is not None:
         address = mapped
     return (
-        address.is_private
+        not address.is_global
+        or address.is_private
         or address.is_loopback
         or address.is_link_local
         or address.is_multicast

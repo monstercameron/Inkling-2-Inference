@@ -3,7 +3,9 @@ package remote
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -202,5 +204,78 @@ func TestSignedInProxy(t *testing.T) {
 	line, err := bufio.NewReader(res.Body).ReadString('\n')
 	if err != nil || line != "data: a\n" || time.Since(start) > 25*time.Millisecond {
 		t.Fatalf("first token %q after %v (err %v)", line, time.Since(start), err)
+	}
+}
+
+func TestGatewayNegativeAuthOriginPayloadMethodAndWakePaths(t *testing.T) {
+	f := newFixture(t)
+
+	// 1. Forged, malformed, and expired session cookies are rejected.
+	expiredCookie := &http.Cookie{Name: sessionCookie, Value: "100.forged"}
+	tamperedCookie := &http.Cookie{Name: sessionCookie, Value: "9999999999.invalidsignature"}
+	malformedCookie := &http.Cookie{Name: sessionCookie, Value: "not-even-dotted"}
+	for _, c := range []*http.Cookie{expiredCookie, tamperedCookie, malformedCookie} {
+		if r := f.do(t, http.MethodGet, "/api/status", "", c, nil); r.StatusCode != http.StatusUnauthorized {
+			t.Errorf("cookie %q should be rejected with 401, got %d", c.Value, r.StatusCode)
+		}
+		if h := health(t, f.do(t, http.MethodGet, "/gateway/health", "", c, nil)); h["signed_in"] != false {
+			t.Errorf("cookie %q reported signed_in=true on health", c.Value)
+		}
+	}
+
+	// 2. Malformed JSON and oversized (>1 KiB) pairing payloads return 400.
+	if r := f.do(t, http.MethodPost, "/gateway/pair", "{bad json", nil, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed pair JSON: got %d, want 400", r.StatusCode)
+	}
+	bigBody := `{"code":"` + strings.Repeat("1", 2048) + `"}`
+	if r := f.do(t, http.MethodPost, "/gateway/pair", bigBody, nil, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized pair body: got %d, want 400", r.StatusCode)
+	}
+
+	// 3. Missing Origin on state-changing POST or WebSocket upgrade returns 403.
+	if r := f.do(t, http.MethodPost, "/gateway/sign-out", "", nil, map[string]string{"Origin": ""}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing origin on POST: got %d, want 403", r.StatusCode)
+	}
+	if r := f.do(t, http.MethodGet, "/api/voice/ws", "", nil, map[string]string{"Upgrade": "websocket", "Origin": "https://evil.example"}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("foreign origin on websocket upgrade: got %d, want 403", r.StatusCode)
+	}
+
+	// 4. Disallowed HTTP method on shell returns 405.
+	if r := f.do(t, http.MethodPost, "/", "", nil, nil); r.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /: got %d, want 405", r.StatusCode)
+	}
+
+	// 5. Wake endpoint: 401 signed out, 501 when Wake callback is nil.
+	if r := f.do(t, http.MethodPost, "/gateway/wake", "", nil, nil); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("signed-out wake: got %d, want 401", r.StatusCode)
+	}
+	cookie := f.pair(t)
+	if r := f.do(t, http.MethodPost, "/gateway/wake", "", cookie, nil); r.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("nil wake callback: got %d, want 501", r.StatusCode)
+	}
+
+	// 6. Wake failure returns 502 and dead backend proxy returns 502 laptop_offline.
+	gwFail, err := New(Config{
+		Auth:       NewAuth(testCode, "test-session-key-0123456789abcdef"),
+		BackendURL: f.backend.URL,
+		AssetDir:   t.TempDir(),
+		Wake:       func(context.Context) error { return errors.New("wake failed") },
+	}, Site{Host: f.host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqWake := httptest.NewRequest(http.MethodPost, "http://"+f.host+"/gateway/wake", nil)
+	reqWake.Host = f.host
+	reqWake.Header.Set("Origin", "http://"+f.host)
+	reqWake.AddCookie(cookie)
+	recWake := httptest.NewRecorder()
+	gwFail.ServeHTTP(recWake, reqWake)
+	if recWake.Code != http.StatusBadGateway {
+		t.Fatalf("failing wake callback: got %d, want 502", recWake.Code)
+	}
+
+	f.backend.Close()
+	if r := f.do(t, http.MethodGet, "/api/status", "", cookie, nil); r.StatusCode != http.StatusBadGateway {
+		t.Fatalf("proxied request with closed backend: got %d, want 502", r.StatusCode)
 	}
 }

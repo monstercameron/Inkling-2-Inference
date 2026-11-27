@@ -49,3 +49,30 @@ func TestRouterServesRuntimeAndProxiesAPI(t *testing.T) {
 		t.Fatalf("expected proxied /api/status 200, got %d %q", recAPI.Code, recAPI.Body.String())
 	}
 }
+
+func TestRouterNegativePathsAndBackendDown(t *testing.T) {
+	deadBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadBackend.URL
+	deadBackend.Close()
+
+	sup := backend.NewSupervisor("", deadURL)
+	handler := NewHandler(sup, "web", false, 8298)
+
+	// Unknown, traversal, and non-whitelisted asset paths must return 404.
+	for _, badPath := range []string{"/unknown", "/../go.mod", "/_gwc/secret", "/settings.json", "/api", "/v1"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s: got %d, want 404", badPath, rec.Code)
+		}
+	}
+
+	// Proxied API / OpenAI endpoints return 502 when the backend is unavailable.
+	for _, apiPath := range []string{"/api/status", "/v1/models", "/mcp"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, apiPath, nil))
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("GET %s with dead backend: got %d, want 502", apiPath, rec.Code)
+		}
+	}
+}

@@ -26,11 +26,25 @@ All commits and releases in this repository MUST follow **Semantic Versioning (S
   - `cmd/desktop/` & `cmd/web/`: Native Windows WebView2 Desktop + System Tray client and standalone LAN web host.
   - `inkling_server/`: Python FastAPI + CUDA/Triton inference backend, OpenAI `/v1` API, MCP client/server, voice, search, memory, and browser automation.
 
+## UI Styling: Design Tokens
+
+- **All CSS uses the design tokens** in `gwc_assets/src/tokens.css`. See `docs/design-tokens.md`.
+  - **Feature CSS** (`app.css`, `mobile.css`, anything new) uses semantic tokens only: `--bg`, `--surface*`, `--text*`, `--accent*`, `--line*`, status colors, and the `--text-*` / `--weight-*` / `--r-*` / `--space-*` / `--z-*` / `--t-*` scales.
+  - **No raw values:** `tokens.css` is the only file with raw design values. Feature CSS has no raw colors, sizes, spacing, borders, shadows, filters, line heights, letter spacing, opacity, radii, large z-indexes or transition durations, and defines no custom properties of its own. Breakpoints are limited to 640/720/860/1100 px. Interactive elements get hover/press feedback from `.pressable` and lists animate in with `.stagger`. For a one-off transparency, use `color-mix(in srgb, var(--token) N%, transparent)`.
+  - **Defining tokens:** themes are defined once with `light-dark()`. New colors go into `tokens.css` as a reference value plus a semantic token. Never reference `--ref-*` outside `tokens.css`.
+  - **Enforced by** `go test ./internal/designtokens/`. Run it with the other checks.
+
 ## Security & Public-Repo Hygiene
 
 - **Never commit secrets or machine-specific data**: Keep `settings.json`, `memory.json`, `.env*`, API keys, certificates, personal usernames, local machine paths, and real local LAN IPs out of tracked files and tests.
 - **Preserve network & tool guards**: Keep private-LAN/loopback CSRF origin checks (`403` on foreign origins), `web_fetch` SSRF protection, and sandboxed `<iframe sandbox="allow-scripts">` isolation intact.
 - **Do not modify or copy external model weight folders** referenced by the user's local `settings.json`.
+
+## Testing & Code Coverage
+
+- **Target ≥ 70% statement coverage** across unit-testable Go packages (`internal/...`, `frontend/internal/...`, `frontend/view/...`) and CPU-testable Python backend modules (`inkling_server/`).
+- **Cover both good paths and negative paths**: Every new feature, handler, parser, or tool must ship with clear good-path unit tests plus negative/boundary/security-rejection tests (invalid inputs, malformed payloads, CSRF/origin rejection, SSRF blocks, timeout/error propagation, and atomic failure handling).
+- **Do not regress coverage**: When modifying a package or module, keep statement coverage at or above **70%** (or improve it toward 70% for legacy packages still below the threshold). Measure Go coverage with `go test -cover ...` and Python coverage with `coverage` / `unittest`.
 
 ## Build & Verification
 
@@ -40,12 +54,12 @@ Before committing changes, run the relevant checks:
 # Rebuild GWC WASM, Web server, and Windows Desktop + System Tray app
 go run ./tools/build -target all
 
-# Go static analysis, unit tests, Go Playwright E2E UI tests, and desktop smoke test
-go vet ./internal/... ./cmd/... ./tools/...
-go test -v ./internal/domain/... ./internal/backend/... ./internal/webhost/... ./internal/l10n/... ./frontend/view/...
+# Go static analysis, unit tests (with coverage), Go Playwright E2E UI tests, and desktop smoke test
+go vet ./internal/... ./cmd/... ./tools/... ./remote/...
+go test -cover ./internal/domain/... ./internal/backend/... ./internal/webhost/... ./internal/l10n/... ./internal/remote/... ./internal/diagnostics/... ./internal/pyhost/... ./internal/designtokens/... ./frontend/view/... ./frontend/internal/...
 go test -v -timeout 180s ./internal/e2e/...
 go run ./cmd/desktop --smoke-test
 
-# Python backend tests
-.\.venv\Scripts\python.exe -m unittest tests.test_api tests.test_voice tests.test_mcp tests.test_search tests.test_fs tests.test_memory tests.test_applet_presets tests.test_tool_protocol tests.test_service_concurrency
+# Python backend tests (good-path + negative/security suites)
+.\.venv\Scripts\python.exe -m unittest tests.test_api tests.test_voice tests.test_thinking_cues tests.test_extensions tests.test_tool_router tests.test_mcp tests.test_search tests.test_fs tests.test_memory tests.test_notes tests.test_math tests.test_prompt_stats tests.test_threads tests.test_applet_presets tests.test_applet_actions tests.test_diagnostics tests.test_core_modules tests.test_negative_paths tests.test_tool_protocol tests.test_service_concurrency
 ```

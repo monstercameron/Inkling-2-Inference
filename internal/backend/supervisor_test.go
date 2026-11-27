@@ -257,3 +257,63 @@ func TestProxyHandlerOriginRewriteAndBadGateway(t *testing.T) {
 		t.Fatalf("expected 502 for invalid backend URL, got %d", rec.Code)
 	}
 }
+
+func TestSupervisorNegativeHTTPAndProxyPaths(t *testing.T) {
+	// 1. Upstream returning HTTP 500 or malformed JSON causes FetchStatus error and IsRunning=false.
+	mode := "500"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			if mode == "500" {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("{not valid json"))
+		case "/api/voice/stt/load":
+			http.Error(w, "stt missing", http.StatusInternalServerError)
+		case "/api/voice/tts/load":
+			t.Errorf("TTS load should not be called after STT load fails")
+		}
+	}))
+	defer srv.Close()
+
+	sup := NewSupervisor("", srv.URL)
+	if _, err := sup.FetchStatus(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected HTTP 500 error from FetchStatus, got %v", err)
+	}
+	if sup.IsRunning() {
+		t.Fatal("expected IsRunning=false when /api/status returns 500")
+	}
+
+	mode = "badjson"
+	if _, err := sup.FetchStatus(context.Background()); err == nil {
+		t.Fatal("expected JSON decode error from FetchStatus on malformed body")
+	}
+
+	// Cancelled context fails fast.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sup.FetchStatus(cctx); err == nil {
+		t.Fatal("expected FetchStatus error on cancelled context")
+	}
+
+	// WarmVoice aborts on STT failure without calling TTS.
+	if err := sup.WarmVoice(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected WarmVoice to propagate STT failure, got %v", err)
+	}
+
+	// 2. ProxyHandler returns 502 Bad Gateway when upstream is closed/unreachable.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	deadSup := NewSupervisor("", deadURL)
+	if deadSup.IsRunning() {
+		t.Fatal("expected IsRunning=false for unreachable backend")
+	}
+	rec := httptest.NewRecorder()
+	deadSup.ProxyHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when proxying to unreachable backend, got %d", rec.Code)
+	}
+}

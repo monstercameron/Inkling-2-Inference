@@ -216,15 +216,20 @@ class ExtensionRegistry:
             names.append(tname)
 
         with self._lock:
+            # Validate conflicts before mutating so a failed replacement leaves existing bindings intact.
+            seen_in_group: set[str] = set()
+            for tname in names:
+                if tname in seen_in_group:
+                    raise ValueError(f"Duplicate tool name '{tname}' within group '{gid}'.")
+                seen_in_group.add(tname)
+                owner = self._tool_to_group.get(tname)
+                if owner is not None and owner != gid:
+                    raise ValueError(f"Tool '{tname}' is already registered by group '{owner}'.")
             # Remove stale tool bindings if replacing an existing group id.
             if gid in self._tool_groups:
                 for old_name in self._tool_groups[gid].tool_names():
                     if self._tool_to_group.get(old_name) == gid:
                         del self._tool_to_group[old_name]
-            for tname in names:
-                owner = self._tool_to_group.get(tname)
-                if owner is not None and owner != gid:
-                    raise ValueError(f"Tool '{tname}' is already registered by group '{owner}'.")
             group.id = gid
             group.tools = normalized_tools
             self._tool_groups[gid] = group

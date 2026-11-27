@@ -43,6 +43,7 @@ from .wake import WakeEngineSession, vad_available
 from .mcp_client import McpManager
 from .mcp_server import handle_mcp_request
 from .structured import validate_format
+from .tool_protocol import normalize_message
 
 
 capture_application_logs()
@@ -1800,6 +1801,13 @@ async def chat(request: ChatRequest):
     options["tool_required"] = required
     options["parallel_tool_calls"] = request.parallel_tool_calls is not False
     messages = request.messages
+    try:
+        for msg in messages:
+            if not isinstance(msg, dict):
+                raise ValueError("Each message must be a JSON object.")
+            normalize_message(msg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     instructions = []
     route_meta: dict[str, Any] | None = None
     if (

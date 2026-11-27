@@ -268,6 +268,7 @@ func parseAppletPresetBlock(raw string) (string, string) {
 				return strings.TrimSpace(name), trimmed
 			}
 		}
+		return "", trimmed
 	}
 	first, _, _ := strings.Cut(trimmed, "\n")
 	return strings.TrimSpace(first), trimmed

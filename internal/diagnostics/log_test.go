@@ -1,11 +1,13 @@
 package diagnostics
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -218,5 +220,46 @@ func TestTraceMiddlewareNormalizesRoutesStatusAndRequestID(t *testing.T) {
 				c.idx, got.level, got.method.String, got.route.String, got.status.Int64,
 				c.level, c.method, c.route, c.status)
 		}
+	}
+}
+
+func TestStartInvalidDBPathFallsBackGracefully(t *testing.T) {
+	// Place a regular file where a parent directory is required so MkdirAll/sqlite open fails.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INKLING_DIAGNOSTICS_DB", filepath.Join(blocker, "diag.db"))
+
+	stop := Start(t.TempDir(), "webhost")
+	// Must never panic when emitting without an active DB sink.
+	Emit("ERROR", "webhost", "fallback.test", "should fall back to stderr", errors.New("disk full"))
+	Failure("webhost", "shutdown", errors.New("timeout"))
+	stop()
+}
+
+func TestTraceCanceledContextLogs499(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cancel.db")
+	t.Setenv("INKLING_DIAGNOSTICS_DB", dbPath)
+	t.Setenv("INKLING_LOG_LEVEL", "DEBUG")
+
+	stop := Start(t.TempDir(), "webhost")
+
+	h := Trace("webhost", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Simulate client disconnect before any status/body is written.
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/chat", nil).WithContext(ctx)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	stop()
+
+	events := queryEvents(t, dbPath)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events (host.started + canceled request), got %d", len(events))
+	}
+	if events[1].status.Int64 != 499 || events[1].level != "WARNING" {
+		t.Fatalf("expected status 499 WARNING for canceled request, got status=%d level=%s", events[1].status.Int64, events[1].level)
 	}
 }
