@@ -596,8 +596,19 @@ func (vc *VoiceController) StopWakeListening() {
 	if !w.audioCtx.IsUndefined() && !w.audioCtx.IsNull() {
 		w.audioCtx.Call("close")
 	}
-	if !w.socket.IsUndefined() && !w.socket.IsNull() && w.socket.Get("readyState").Int() <= 1 {
-		w.socket.Call("close")
+	if !w.socket.IsUndefined() && !w.socket.IsNull() {
+		if w.onMsgCb.Value.Truthy() {
+			w.socket.Call("removeEventListener", "message", w.onMsgCb)
+		}
+		if w.onErrCb.Value.Truthy() {
+			w.socket.Call("removeEventListener", "error", w.onErrCb)
+		}
+		if w.onCloseCb.Value.Truthy() {
+			w.socket.Call("removeEventListener", "close", w.onCloseCb)
+		}
+		if w.socket.Get("readyState").Int() <= 1 {
+			w.socket.Call("close")
+		}
 	}
 	if w.procCb.Value.Truthy() {
 		w.procCb.Release()
@@ -926,8 +937,19 @@ func (d *DictationRun) closeResources() {
 	if !d.audioCtx.IsUndefined() && !d.audioCtx.IsNull() {
 		d.audioCtx.Call("close")
 	}
-	if !d.socket.IsUndefined() && !d.socket.IsNull() && d.socket.Get("readyState").Int() <= 1 {
-		d.socket.Call("close")
+	if !d.socket.IsUndefined() && !d.socket.IsNull() {
+		if d.onMsgCb.Value.Truthy() {
+			d.socket.Call("removeEventListener", "message", d.onMsgCb)
+		}
+		if d.onErrCb.Value.Truthy() {
+			d.socket.Call("removeEventListener", "error", d.onErrCb)
+		}
+		if d.onCloseCb.Value.Truthy() {
+			d.socket.Call("removeEventListener", "close", d.onCloseCb)
+		}
+		if d.socket.Get("readyState").Int() <= 1 {
+			d.socket.Call("close")
+		}
 	}
 	if d.procCb.Value.Truthy() {
 		d.procCb.Release()
