@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .diagnostics import record
+
 VALID_CATEGORIES = ("preference", "taste", "reminder", "fact", "project", "other")
 MAX_MEMORY_ITEMS = 500
 MAX_SUMMARY_CHARS = 3200
@@ -20,7 +22,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_list",
-            "description": "List or search saved persistent user memories (preferences, tastes, reminders, facts, projects).",
+            "description": "List or search saved persistent user preference notes (preferences, tastes, communication style, recurring reminders, lasting facts/projects).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -49,7 +51,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_save",
-            "description": "Create or update a persistent memory about the user (preference, taste, reminder, personal fact, or ongoing project). Provide an existing id or matching (category, key) to update in place.",
+            "description": "Create or update a persistent preference note about the user (preference, taste, style, recurring reminder, or lasting fact/project). Provide an existing id or matching (category, key) to update in place. Use journal_save for personal diary/reflection notes and notepad_save for generic notes.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -92,7 +94,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "memory_delete",
-            "description": "Delete a saved memory by id, or by category + key, when the user asks to forget something or it is no longer relevant.",
+            "description": "Delete a saved user preference note by id, or by category + key, when the user asks to forget something or it is no longer relevant.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -167,7 +169,9 @@ class MemoryStore:
                 self._items = [it for it in items if isinstance(it, dict) and it.get("id") and it.get("content")]
             else:
                 self._items = []
-        except Exception:
+        except Exception as exc:
+            record("ERROR", "memory", "store.read_failed", "Could not read the memory store. An empty view was returned.",
+                   error=exc, hint="Inspect the JSON file and its permissions before saving new entries.")
             self._items = []
 
     def _persist_unlocked(self) -> None:

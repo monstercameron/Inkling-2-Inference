@@ -50,6 +50,9 @@ type MarkdownBlock struct {
 	Rows       [][]string
 	PresetName string
 	PresetArgs string
+	// Open marks a fenced block whose closing fence has not arrived yet (the
+	// reply is still streaming it, or was cut off).
+	Open bool
 }
 
 // ParseMarkdown converts Markdown text into structured blocks supporting
@@ -76,13 +79,14 @@ func ParseMarkdown(src string) []MarkdownBlock {
 				codeLines = append(codeLines, lines[i])
 				i++
 			}
-			if i < len(lines) {
+			open := i >= len(lines)
+			if !open {
 				i++
 			}
 			raw := strings.Join(codeLines, "\n")
 			switch lang {
 			case "applet", "app", "chart", "html-applet":
-				blocks = append(blocks, MarkdownBlock{Kind: BlockApplet, Lang: lang, Raw: raw})
+				blocks = append(blocks, MarkdownBlock{Kind: BlockApplet, Lang: lang, Raw: raw, Open: open})
 			case "applet-preset":
 				presetName, presetArgs := parseAppletPresetBlock(raw)
 				blocks = append(blocks, MarkdownBlock{
@@ -91,9 +95,10 @@ func ParseMarkdown(src string) []MarkdownBlock {
 					Raw:        raw,
 					PresetName: presetName,
 					PresetArgs: presetArgs,
+					Open:       open,
 				})
 			default:
-				blocks = append(blocks, MarkdownBlock{Kind: BlockCode, Lang: lang, Raw: raw})
+				blocks = append(blocks, MarkdownBlock{Kind: BlockCode, Lang: lang, Raw: raw, Open: open})
 			}
 			continue
 		}
@@ -387,29 +392,113 @@ func ParseInline(text string) []InlineSpan {
 // BuildAppletSrcDoc wraps an inline ```applet or ```chart snippet into a clean dark-themed
 // sandboxed HTML document for rendering inside <iframe sandbox="allow-scripts">.
 func BuildAppletSrcDoc(raw, lang string) string {
+	return BuildAppletSrcDocWithConfig(raw, lang, "")
+}
+
+// sanitizeAppletConfigJSON ensures configJSON embeds safely inside a <script> tag
+// as a JSON object literal for window.__INKLING_CONFIG__.
+func sanitizeAppletConfigJSON(configJSON string) string {
+	trimmed := strings.TrimSpace(configJSON)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "{}"
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return "{}"
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		return "{}"
+	}
+	return strings.ReplaceAll(string(encoded), "</", `<\/`)
+}
+
+// BuildAppletSrcDocWithConfig wraps an inline ```applet, ```applet-preset, or ```chart
+// snippet into a dark-themed sandboxed HTML document with window.__INKLING_CONFIG__,
+// window.inklingState, window.inklingNotify, and the sandboxed postMessage bridge
+// window.inklingAction(name, payload) so interactive widgets can trigger Studio backend
+// actions without ever relaxing <iframe sandbox="allow-scripts">.
+func BuildAppletSrcDocWithConfig(raw, lang, configJSON string) string {
 	trimmed := strings.TrimSpace(raw)
 	if lang == "chart" && strings.HasPrefix(trimmed, "{") {
-		return buildPureSVGChartDoc(trimmed)
+		return injectIntoHead(buildPureSVGChartDoc(trimmed), appletHostKit)
 	}
+	cfgLiteral := sanitizeAppletConfigJSON(configJSON)
+	bridgeScript := fmt.Sprintf(`<script>
+window.__INKLING_CONFIG__ = %s;
+(function(){
+  let _memState = null;
+  window.inklingState = {
+    load: function(defaults){
+      if (_memState && typeof _memState === 'object') return Object.assign({}, defaults || {}, _memState);
+      return Object.assign({}, defaults || {});
+    },
+    save: function(next){
+      try { _memState = JSON.parse(JSON.stringify(next)); } catch { _memState = next; }
+    }
+  };
+  window.inklingNotify = function(title, message){
+    try { window.parent.postMessage({ __inkling: true, type: 'notify', title: String(title || 'Inkling'), message: String(message || '') }, '*'); } catch {}
+  };
+  const _pending = new Map();
+  let _seq = 1;
+  window.addEventListener('message', function(ev){
+    const d = ev && ev.data;
+    if (!d || d.__inkling !== true || d.type !== 'action_result') return;
+    const entry = _pending.get(d.reqId);
+    if (!entry) return;
+    _pending.delete(d.reqId);
+    clearTimeout(entry.timer);
+    entry.resolve(d.ok ? (d.result || { ok: true }) : { ok: false, error: d.error || 'Action failed' });
+  });
+  window.inklingAction = function(action, payload){
+    return new Promise(function(resolve){
+      const reqId = 'act_' + (_seq++) + '_' + Date.now();
+      const timer = setTimeout(function(){
+        _pending.delete(reqId);
+        resolve({ ok: false, error: 'Action timed out' });
+      }, 16000);
+      _pending.set(reqId, { resolve: resolve, timer: timer });
+      try {
+        window.parent.postMessage({
+          __inkling: true,
+          type: 'action',
+          reqId: reqId,
+          action: String(action || ''),
+          payload: (payload && typeof payload === 'object') ? payload : { value: payload }
+        }, '*');
+      } catch (err) {
+        _pending.delete(reqId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    });
+  };
+})();
+</script>`, cfgLiteral)
+
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") {
-		return trimmed
+		return injectIntoHead(trimmed, appletHostKit+bridgeScript)
 	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
-  :root{color-scheme:dark;--bg:#0b1726;--card:#102337;--text:#e9f5fb;--muted:#93b0c0;--mint:#8ce8c2;--aqua:#a3e8df;--line:rgba(163,232,223,.18)}
+  /* Studio's tokens (sent by the page as --ink-*), with dark fallbacks. */
+  :root{color-scheme:dark;--bg:transparent;--surface:var(--ink-surface2,#102337);--card:var(--ink-surface2,#102337);--text:var(--ink-text,#e9f5fb);--muted:var(--ink-text2,#93b0c0);--accent:var(--ink-accent,#a3e8df);--mint:var(--ink-accent,#8ce8c2);--aqua:var(--ink-accentText,#a3e8df);--border:var(--ink-lineStrong,rgba(163,232,223,.18));--line:var(--ink-line,rgba(163,232,223,.18))}
   *{box-sizing:border-box}
-  body{margin:0;padding:14px;background:var(--bg);color:var(--text);font:13.5px/1.5 "Segoe UI",system-ui,sans-serif}
-  button{background:rgba(163,232,223,.14);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
-  button:hover{background:rgba(163,232,223,.26)}
-  input,select{background:#08131f;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 9px}
+  body{margin:0;padding:2px 1px;color:var(--text);font:14px/1.55 var(--ink-font,"Segoe UI",system-ui,sans-serif)}
+  button{background:var(--ink-surface3,rgba(163,232,223,.14));color:var(--text);border:1px solid var(--border);border-radius:10px;padding:7px 13px;cursor:pointer;font:inherit}
+  button:hover{background:var(--ink-accentSoft,rgba(163,232,223,.26))}
+  input,select,textarea{background:var(--ink-surface,#08131f);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:7px 10px;font:inherit}
 </style>
+%s
+%s
 </head>
 <body>%s</body>
-</html>`, trimmed)
+</html>`, appletHostKit, bridgeScript, trimmed)
 }
 
 type chartSpec struct {
@@ -461,15 +550,15 @@ func buildPureSVGChartDoc(rawJSON string) string {
 			label = spec.Data.Labels[idx]
 		}
 		fmt.Fprintf(&bars, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="5" fill="%s" opacity="0.9"/>`, x, y, barW, bh, color)
-		fmt.Fprintf(&bars, `<text x="%.1f" y="%.1f" text-anchor="middle" fill="#dcf6ff" font-size="11">%.4g</text>`, x+barW/2, y-5, v)
-		fmt.Fprintf(&bars, `<text x="%.1f" y="%d" text-anchor="middle" fill="#95b5c6" font-size="11">%s</text>`, x+barW/2, h-10, html.EscapeString(label))
+		fmt.Fprintf(&bars, `<text class="v" x="%.1f" y="%.1f" text-anchor="middle" font-size="11">%.4g</text>`, x+barW/2, y-5, v)
+		fmt.Fprintf(&bars, `<text class="l" x="%.1f" y="%d" text-anchor="middle" font-size="11">%s</text>`, x+barW/2, h-10, html.EscapeString(label))
 	}
 	title := spec.Title
 	if title == "" {
 		title = ds.Label
 	}
 	return fmt.Sprintf(`<!doctype html>
-<html><head><meta charset="utf-8"><style>body{margin:0;padding:12px;background:#0b1726;color:#e9f5fb;font:13px "Segoe UI",system-ui,sans-serif}h3{margin:0 0 8px;font-size:13.5px;color:#dff8f4}svg{width:100%%;height:auto;display:block}</style></head>
-<body><h3>%s</h3><svg viewBox="0 0 %d %d"><line x1="%d" y1="%d" x2="%d" y2="%d" stroke="rgba(163,232,223,.25)"/>%s</svg></body></html>`,
+<html><head><meta charset="utf-8"><style>body{margin:0;padding:2px 1px;color:var(--ink-text,#e9f5fb);font:13px var(--ink-font,"Segoe UI",system-ui,sans-serif)}h3{margin:0 0 8px;font-size:13.5px;color:var(--ink-text,#dff8f4)}svg{width:100%%;height:auto;display:block}.v{fill:var(--ink-text,#dcf6ff)}.l{fill:var(--ink-text3,#95b5c6)}.axis{stroke:var(--ink-lineStrong,rgba(163,232,223,.25))}</style></head>
+<body><h3>%s</h3><svg viewBox="0 0 %d %d"><line class="axis" x1="%d" y1="%d" x2="%d" y2="%d"/>%s</svg></body></html>`,
 		html.EscapeString(title), w, h, padL, padT+plotH, w-16, padT+plotH, bars.String())
 }

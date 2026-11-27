@@ -706,6 +706,710 @@ $('spin-btn').onclick = () => {
 render();
 </script>""",
     },
+    {
+        "id": "stopwatch",
+        "name": "Precision Stopwatch & Laps",
+        "category": "time",
+        "description": "High-precision stopwatch with millisecond readout, Start/Pause/Reset, Lap split tracking (fastest/slowest highlighted), and one-click copy.",
+        "default_config": {"title": "Stopwatch", "autoStart": False},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.readout{text-align:center;padding:12px 8px;border-radius:11px;background:var(--surface);border:1px solid var(--border)}
+.big{font:700 34px/1 Consolas,monospace;letter-spacing:.03em;color:var(--accent)}
+.sub{font:12px/1.3 Consolas,monospace;color:var(--muted);margin-top:4px}
+.row{display:flex;gap:6px}.row button{flex:1;cursor:pointer}
+.btn-primary{background:linear-gradient(135deg,#c8f6ea,#87d0c9);color:#13353d;border-color:transparent;font-weight:600}
+.laps{display:flex;flex-direction:column;gap:4px;max-height:140px;overflow:auto}
+.lrow{display:flex;justify-content:space-between;align-items:center;padding:5px 9px;border-radius:8px;background:var(--surface);border:1px solid var(--border);font:12px/1.3 Consolas,monospace}
+.badge{font-size:10px;padding:1px 6px;border-radius:99px;font-family:system-ui,sans-serif}
+.badge.fast{background:rgba(140,232,194,.2);color:#9ff3d1}.badge.slow{background:rgba(248,113,113,.2);color:#fca5a5}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="sw-title">Stopwatch</strong><button id="copy-laps" type="button" style="font-size:11.5px;padding:4px 8px">Copy laps</button></div>
+  <div class="readout"><div class="big" id="elapsed">00:00.00</div><div class="sub" id="lap-cur">Lap 1 · 00:00.00</div></div>
+  <div class="row"><button id="toggle-btn" class="btn-primary">Start</button><button id="lap-btn" disabled>Lap</button><button id="reset-btn">Reset</button></div>
+  <div class="laps" id="laps"></div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const st = window.inklingState.load({ title: cfg.title || 'Stopwatch', baseMs: 0, startedAt: cfg.autoStart ? Date.now() : null, laps: [] });
+const $ = (id) => document.getElementById(id);
+$('sw-title').textContent = st.title;
+const save = () => window.inklingState.save(st);
+function nowMs(){ return st.baseMs + (st.startedAt ? Date.now() - st.startedAt : 0); }
+function fmt(ms){
+  ms = Math.max(0, Math.floor(ms));
+  const cs = Math.floor((ms % 1000) / 10), s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
+  return (h ? String(h).padStart(2,'0')+':' : '') + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0') + '.' + String(cs).padStart(2,'0');
+}
+function renderLaps(){
+  const box = $('laps'); box.replaceChildren();
+  if (!st.laps.length) return;
+  const splits = st.laps.map((l) => l.split);
+  const minS = splits.length > 1 ? Math.min(...splits) : -1;
+  const maxS = splits.length > 1 ? Math.max(...splits) : -1;
+  st.laps.forEach((l, i) => {
+    const r = document.createElement('div'); r.className = 'lrow';
+    const left = document.createElement('span'); left.textContent = '#' + (st.laps.length - i);
+    const mid = document.createElement('span'); mid.textContent = '+' + fmt(l.split);
+    const right = document.createElement('span'); right.textContent = fmt(l.total);
+    if (l.split === minS) { const b = document.createElement('span'); b.className='badge fast'; b.textContent='Fast'; left.append(' ', b); }
+    else if (l.split === maxS) { const b = document.createElement('span'); b.className='badge slow'; b.textContent='Slow'; left.append(' ', b); }
+    r.append(left, mid, right); box.append(r);
+  });
+}
+function draw(){
+  const tot = nowMs();
+  const prevTotal = st.laps.length ? st.laps[0].total : 0;
+  $('elapsed').textContent = fmt(tot);
+  $('lap-cur').textContent = 'Lap ' + (st.laps.length + 1) + ' · ' + fmt(tot - prevTotal);
+  const running = Boolean(st.startedAt);
+  $('toggle-btn').textContent = running ? 'Pause' : (tot > 0 ? 'Resume' : 'Start');
+  $('lap-btn').disabled = !running;
+}
+$('toggle-btn').onclick = () => {
+  if (st.startedAt) { st.baseMs += Date.now() - st.startedAt; st.startedAt = null; }
+  else { st.startedAt = Date.now(); }
+  save(); draw();
+};
+$('lap-btn').onclick = () => {
+  if (!st.startedAt) return;
+  const tot = nowMs(), prev = st.laps.length ? st.laps[0].total : 0;
+  st.laps.unshift({ total: tot, split: tot - prev });
+  save(); renderLaps(); draw();
+};
+$('reset-btn').onclick = () => { st.baseMs = 0; st.startedAt = null; st.laps = []; save(); renderLaps(); draw(); };
+$('copy-laps').onclick = async () => {
+  const txt = st.laps.map((l, i) => 'Lap ' + (st.laps.length - i) + ': +' + fmt(l.split) + ' (' + fmt(l.total) + ')').join('\n') || fmt(nowMs());
+  try { await navigator.clipboard.writeText(txt); $('copy-laps').textContent = 'Copied'; setTimeout(() => $('copy-laps').textContent = 'Copy laps', 1200); } catch {}
+};
+renderLaps(); draw(); setInterval(draw, 45);
+</script>""",
+    },
+    {
+        "id": "slider",
+        "name": "Interactive Live Slider",
+        "category": "controls",
+        "description": "Precision range slider with live value readout, quick preset buttons, optional mute/reset, and native Inkling Action bridge for controlling local OS APIs (volume, brightness) or smart-home dimmers.",
+        "default_config": {"title": "Control Slider", "min": 0, "max": 100, "step": 1, "value": 50, "unit": "%", "presets": [0, 25, 50, 75, 100], "action": "", "readAction": "", "debounceMs": 90},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.title{font-weight:600;font-size:14.5px}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.stage{padding:12px 14px;border-radius:11px;background:var(--surface);border:1px solid var(--border);display:flex;flex-direction:column;gap:10px}
+.val-row{display:flex;justify-content:space-between;align-items:baseline}
+.val{font:700 30px/1 Consolas,monospace;color:var(--accent)}
+.bounds{font-size:11.5px;color:var(--muted)}
+input[type=range]{width:100%;accent-color:#8ce8c2;cursor:pointer;padding:0;border:0;background:transparent;height:24px}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+.row button{flex:1;min-width:44px;font-size:12px;padding:5px 8px;cursor:pointer}
+.row button.active{background:rgba(163,232,223,.22);border-color:rgba(163,232,223,.55);color:#e8fffc;font-weight:600}
+</style>
+<div class="wrap">
+  <div class="top"><span class="title" id="s-title">Control Slider</span><span class="pill" id="s-status">Ready</span></div>
+  <div class="stage">
+    <div class="val-row"><div class="val" id="s-val">50%</div><div class="bounds" id="s-bounds">0 – 100%</div></div>
+    <input id="s-range" type="range" min="0" max="100" step="1" value="50" aria-label="Slider value">
+    <div class="row" id="s-presets"></div>
+  </div>
+  <div class="row" id="s-tools">
+    <button id="s-dec" type="button">− Step</button>
+    <button id="s-mute" type="button" style="display:none">Mute</button>
+    <button id="s-inc" type="button">+ Step</button>
+    <button id="s-sync" type="button" style="display:none">Refresh</button>
+  </div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const minV = Number.isFinite(Number(cfg.min)) ? Number(cfg.min) : 0;
+const maxV = Number.isFinite(Number(cfg.max)) ? Number(cfg.max) : 100;
+const stepV = Number(cfg.step) > 0 ? Number(cfg.step) : 1;
+const unit = cfg.unit !== undefined ? String(cfg.unit) : '%';
+const actionName = String(cfg.action || '').trim();
+const readAction = String(cfg.readAction || '').trim();
+const debounceMs = Math.max(20, Number(cfg.debounceMs) || 90);
+const presets = Array.isArray(cfg.presets) ? cfg.presets : [minV, Math.round(minV + (maxV-minV)*0.25), Math.round(minV + (maxV-minV)*0.5), Math.round(minV + (maxV-minV)*0.75), maxV];
+const st = window.inklingState.load({ value: Number.isFinite(Number(cfg.value)) ? Number(cfg.value) : Math.round((minV+maxV)/2), muted: Boolean(cfg.muted) });
+const $ = (id) => document.getElementById(id);
+const range = $('s-range');
+range.min = String(minV); range.max = String(maxV); range.step = String(stepV);
+$('s-title').textContent = cfg.title || cfg.label || 'Control Slider';
+$('s-bounds').textContent = minV + unit + ' – ' + maxV + unit;
+if (readAction) $('s-sync').style.display = '';
+if (cfg.showMute || /vol|audio|sound/i.test($('s-title').textContent)) $('s-mute').style.display = '';
+function setStatus(txt, cls){ const el = $('s-status'); el.textContent = txt; el.className = 'pill' + (cls ? ' ' + cls : ''); }
+function draw(){
+  range.value = String(st.value);
+  $('s-val').textContent = (st.muted ? 'Muted · ' : '') + st.value + unit;
+  $('s-mute').textContent = st.muted ? 'Unmute' : 'Mute';
+  $('s-mute').classList.toggle('active', Boolean(st.muted));
+  document.querySelectorAll('#s-presets button').forEach((b) => b.classList.toggle('active', Number(b.dataset.v) === Number(st.value)));
+}
+let timer = null;
+async function dispatch(extra){
+  window.inklingState.save(st);
+  if (!actionName || !window.inklingAction) { setStatus('Local', ''); return; }
+  setStatus('Applying…', '');
+  const payload = Object.assign({ value: Number(st.value), muted: Boolean(st.muted) }, cfg.payload || {}, extra || {});
+  const res = await window.inklingAction(actionName, payload);
+  if (res && res.ok) {
+    if (res.value !== undefined && Number.isFinite(Number(res.value))) st.value = Number(res.value);
+    if (res.muted !== undefined) st.muted = Boolean(res.muted);
+    window.inklingState.save(st); draw();
+    setStatus('Synced', 'ok');
+  } else {
+    setStatus((res && res.error) ? String(res.error).slice(0, 38) : 'Error', 'err');
+  }
+}
+function scheduleDispatch(){ clearTimeout(timer); timer = setTimeout(() => dispatch(), debounceMs); }
+async function syncRead(){
+  if (!readAction || !window.inklingAction) return;
+  setStatus('Reading…', '');
+  const res = await window.inklingAction(readAction, cfg.readPayload || {});
+  if (res && res.ok) {
+    const v = res.value !== undefined ? res.value : (res.volume !== undefined ? res.volume : (res.data && res.data.value));
+    if (v !== undefined && Number.isFinite(Number(v))) st.value = Number(v);
+    if (res.muted !== undefined) st.muted = Boolean(res.muted);
+    window.inklingState.save(st); draw();
+    setStatus('Live', 'ok');
+  } else {
+    setStatus((res && res.error) ? String(res.error).slice(0, 38) : 'Offline', 'err');
+  }
+}
+const pbox = $('s-presets');
+presets.forEach((p) => {
+  const b = document.createElement('button'); b.type='button'; b.dataset.v = String(p); b.textContent = p + unit;
+  b.onclick = () => { st.value = Number(p); st.muted = false; draw(); dispatch(); };
+  pbox.append(b);
+});
+range.oninput = (e) => { st.value = Number(e.target.value); if (st.value > minV) st.muted = false; draw(); scheduleDispatch(); };
+range.onchange = (e) => { clearTimeout(timer); st.value = Number(e.target.value); draw(); dispatch(); };
+$('s-dec').onclick = () => { st.value = Math.max(minV, Number((st.value - stepV).toFixed(4))); draw(); dispatch(); };
+$('s-inc').onclick = () => { st.value = Math.min(maxV, Number((st.value + stepV).toFixed(4))); draw(); dispatch(); };
+$('s-mute').onclick = () => { st.muted = !st.muted; draw(); dispatch({ muted: st.muted }); };
+$('s-sync').onclick = () => syncRead();
+draw();
+if (actionName) setStatus('Linked: ' + actionName, 'ok');
+if (readAction) syncRead();
+</script>""",
+    },
+    {
+        "id": "toggle",
+        "name": "Switch & Toggle Deck",
+        "category": "controls",
+        "description": "Single or multi-switch toggle panel with animated switches, status readouts, and native Inkling Action bridge for lights, smart plugs, mute, dark mode, or feature flags.",
+        "default_config": {"title": "Switches", "items": [{"id": "power", "label": "Power", "on": False, "action": "", "readAction": ""}]},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:9px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.list{display:flex;flex-direction:column;gap:7px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border)}
+.info{display:flex;flex-direction:column;gap:2px}
+.name{font-weight:600;font-size:13.5px}.sub{font-size:11.5px;color:var(--muted)}
+.sw{position:relative;width:46px;height:26px;border-radius:99px;background:rgba(190,224,239,.18);border:1px solid var(--border);cursor:pointer;transition:background .18s;padding:0;flex-shrink:0}
+.sw::after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:#dbeff7;transition:transform .18s}
+.sw.on{background:linear-gradient(135deg,#8ce8c2,#66adb4);border-color:transparent}
+.sw.on::after{transform:translateX(20px);background:#0c242b}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="t-title">Switches</strong><span class="pill" id="t-status">Ready</span></div>
+  <div class="list" id="t-list"></div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const seedItems = Array.isArray(cfg.items) && cfg.items.length
+  ? cfg.items
+  : [{ id: cfg.id || 'switch_1', label: cfg.label || cfg.title || 'Power', subtitle: cfg.subtitle || '', on: Boolean(cfg.on ?? cfg.value), action: cfg.action || '', readAction: cfg.readAction || '', payload: cfg.payload || {} }];
+const st = window.inklingState.load({ items: seedItems.map((it, i) => ({ id: it.id || ('sw_'+i), label: it.label || ('Switch '+(i+1)), subtitle: it.subtitle || '', on: Boolean(it.on), action: it.action || cfg.action || '', readAction: it.readAction || cfg.readAction || '', payload: it.payload || {} })) });
+const $ = (id) => document.getElementById(id);
+$('t-title').textContent = cfg.title || 'Switches';
+function setStatus(txt, cls){ const el=$('t-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+function render(){
+  const box = $('t-list'); box.replaceChildren();
+  st.items.forEach((item) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const info = document.createElement('div'); info.className = 'info';
+    const nm = document.createElement('span'); nm.className = 'name'; nm.textContent = item.label;
+    const sub = document.createElement('span'); sub.className = 'sub'; sub.textContent = item.subtitle || (item.on ? 'On' : 'Off');
+    info.append(nm, sub);
+    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'sw' + (item.on ? ' on' : '');
+    btn.setAttribute('role', 'switch'); btn.setAttribute('aria-checked', String(item.on)); btn.setAttribute('aria-label', item.label);
+    btn.onclick = async () => {
+      item.on = !item.on;
+      window.inklingState.save(st); render();
+      if (!item.action || !window.inklingAction) { setStatus(item.label + ': ' + (item.on ? 'On' : 'Off'), 'ok'); return; }
+      setStatus('Updating…', '');
+      const res = await window.inklingAction(item.action, Object.assign({ id: item.id, on: item.on, value: item.on }, item.payload || {}));
+      if (res && res.ok) {
+        if (res.on !== undefined) item.on = Boolean(res.on);
+        else if (res.muted !== undefined) item.on = Boolean(res.muted);
+        window.inklingState.save(st); render();
+        setStatus('Synced', 'ok');
+      } else {
+        setStatus((res && res.error) ? String(res.error).slice(0, 36) : 'Error', 'err');
+      }
+    };
+    row.append(info, btn); box.append(row);
+  });
+}
+async function syncAll(){
+  for (const item of st.items) {
+    if (item.readAction && window.inklingAction) {
+      const res = await window.inklingAction(item.readAction, Object.assign({ id: item.id }, item.payload || {}));
+      if (res && res.ok) {
+        if (res.on !== undefined) item.on = Boolean(res.on);
+        else if (res.muted !== undefined) item.on = Boolean(res.muted);
+        else if (typeof res.value === 'boolean') item.on = res.value;
+      }
+    }
+  }
+  window.inklingState.save(st); render();
+}
+render(); syncAll();
+</script>""",
+    },
+    {
+        "id": "button_pad",
+        "name": "Action Button Pad",
+        "category": "controls",
+        "description": "Customizable macro & remote-control button grid wired to Inkling Actions (scenes, media controls, Wake-on-LAN, scripts, webhooks) with live response log.",
+        "default_config": {"title": "Quick Actions", "columns": 3, "buttons": [{"label": "Action 1", "action": "", "payload": {}}, {"label": "Action 2", "action": "", "payload": {}}, {"label": "Action 3", "action": "", "payload": {}}]},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.grid{display:grid;gap:8px}
+.pad-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:12px 8px;border-radius:10px;background:var(--surface);border:1px solid var(--border);color:var(--text);cursor:pointer;font-weight:600;font-size:13px;transition:transform .08s,background .15s}
+.pad-btn:active{transform:scale(.97)}
+.pad-btn.primary{background:linear-gradient(135deg,rgba(200,246,234,.22),rgba(135,208,201,.18));border-color:rgba(163,232,223,.45)}
+.pad-btn.danger{background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.4);color:#fecaca}
+.pad-btn .ic{font-size:18px;line-height:1}
+.log{font:11.5px/1.4 Consolas,monospace;color:var(--muted);padding:7px 9px;border-radius:8px;background:rgba(0,0,0,.22);border:1px solid var(--border);min-height:28px;white-space:pre-wrap;word-break:break-word}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="bp-title">Quick Actions</strong><span class="pill" id="bp-status">Ready</span></div>
+  <div class="grid" id="bp-grid"></div>
+  <div class="log" id="bp-log">Press a button to run its action.</div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const buttons = Array.isArray(cfg.buttons) && cfg.buttons.length ? cfg.buttons : [{ label: 'Ping', icon: '⚡', action: cfg.action || '', payload: cfg.payload || {} }];
+const cols = Math.max(1, Math.min(4, Number(cfg.columns) || Math.min(3, buttons.length)));
+const st = window.inklingState.load({ lastLog: '' });
+const $ = (id) => document.getElementById(id);
+$('bp-title').textContent = cfg.title || 'Quick Actions';
+$('bp-grid').style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
+if (st.lastLog) $('bp-log').textContent = st.lastLog;
+function setStatus(txt, cls){ const el=$('bp-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+buttons.forEach((b) => {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'pad-btn' + (b.tone === 'primary' ? ' primary' : b.tone === 'danger' ? ' danger' : '');
+  if (b.icon) { const ic = document.createElement('span'); ic.className='ic'; ic.textContent = b.icon; el.append(ic); }
+  const lb = document.createElement('span'); lb.textContent = b.label || 'Run'; el.append(lb);
+  el.onclick = async () => {
+    const act = b.action || cfg.action || '';
+    const ts = new Date().toLocaleTimeString([], { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+    if (!act || !window.inklingAction) {
+      st.lastLog = '[' + ts + '] Pressed "' + (b.label || 'Button') + '" (no backend action linked)';
+      $('bp-log').textContent = st.lastLog; window.inklingState.save(st); setStatus('Clicked', 'ok'); return;
+    }
+    setStatus('Running…', '');
+    const res = await window.inklingAction(act, b.payload || { button: b.label });
+    if (res && res.ok) {
+      const summary = res.message || (res.value !== undefined ? String(res.value) : JSON.stringify(res.data ?? res).slice(0, 140));
+      st.lastLog = '[' + ts + '] ' + b.label + ' → ' + summary;
+      setStatus('Done', 'ok');
+    } else {
+      st.lastLog = '[' + ts + '] ' + b.label + ' error: ' + ((res && res.error) || 'Failed');
+      setStatus('Error', 'err');
+    }
+    $('bp-log').textContent = st.lastLog;
+    window.inklingState.save(st);
+  };
+  $('bp-grid').append(el);
+});
+</script>""",
+    },
+    {
+        "id": "color_picker",
+        "name": "Smart Light & Color Controller",
+        "category": "controls",
+        "description": "RGB color picker, warm-to-cool Kelvin presets, brightness slider, and power switch wired to Inkling Actions (WLED, Philips Hue, Home Assistant, LIFX).",
+        "default_config": {"title": "Smart Light", "hex": "#8ce8c2", "brightness": 80, "on": True, "action": "", "readAction": ""},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.card{display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:11px;background:var(--surface);border:1px solid var(--border)}
+.head-row{display:flex;align-items:center;gap:10px}
+.swatch-preview{width:42px;height:42px;border-radius:10px;border:1px solid var(--border);flex-shrink:0}
+.hex-meta{flex:1;font:12.5px/1.35 Consolas,monospace}
+.swatches{display:flex;gap:6px;flex-wrap:wrap}
+.dot{width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.22);cursor:pointer;padding:0}
+input[type=range]{width:100%;accent-color:#8ce8c2;padding:0;border:0;background:transparent}
+.brow{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="c-title">Smart Light</strong><div style="display:flex;gap:6px;align-items:center"><button id="c-power" type="button" style="font-size:12px;padding:4px 10px">On</button><span class="pill" id="c-status">Ready</span></div></div>
+  <div class="card">
+    <div class="head-row">
+      <div class="swatch-preview" id="c-prev"></div>
+      <div class="hex-meta"><div id="c-hex">#8CE8C2</div><div style="color:var(--muted)" id="c-rgb">rgb(140, 232, 194)</div></div>
+      <input id="c-pick" type="color" value="#8ce8c2" aria-label="Pick color" style="width:44px;height:36px;padding:2px;cursor:pointer">
+    </div>
+    <div class="swatches" id="c-swatches"></div>
+    <div class="brow"><span>Brightness</span><strong id="c-bval">80%</strong></div>
+    <input id="c-bright" type="range" min="1" max="100" value="80" aria-label="Brightness">
+  </div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const actionName = String(cfg.action || '').trim();
+const st = window.inklingState.load({ hex: cfg.hex || '#8ce8c2', brightness: Number(cfg.brightness) || 80, on: cfg.on !== false });
+const $ = (id) => document.getElementById(id);
+$('c-title').textContent = cfg.title || 'Smart Light';
+const palette = ['#ffd4a3','#fff1e0','#d8eeff','#ff6b6b','#ffa94d','#ffd43b','#8ce8c2','#4dabf7','#b197fc','#f06595'];
+function hexToRgb(h){ const n = parseInt(h.replace('#',''), 16); return { r:(n>>16)&255, g:(n>>8)&255, b:n&255 }; }
+function setStatus(txt, cls){ const el=$('c-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+function draw(){
+  const rgb = hexToRgb(st.hex);
+  $('c-prev').style.background = st.on ? st.hex : '#1a2634';
+  $('c-prev').style.opacity = st.on ? String(0.25 + 0.75 * (st.brightness/100)) : '0.4';
+  $('c-hex').textContent = st.hex.toUpperCase();
+  $('c-rgb').textContent = 'rgb(' + rgb.r + ', ' + rgb.g + ', ' + rgb.b + ')';
+  $('c-pick').value = st.hex;
+  $('c-bright').value = String(st.brightness);
+  $('c-bval').textContent = st.brightness + '%';
+  $('c-power').textContent = st.on ? 'Power: On' : 'Power: Off';
+}
+let timer = null;
+async function send(){
+  window.inklingState.save(st);
+  if (!actionName || !window.inklingAction) { setStatus('Local', ''); return; }
+  setStatus('Sending…', '');
+  const rgb = hexToRgb(st.hex);
+  const res = await window.inklingAction(actionName, Object.assign({ on: st.on, hex: st.hex, r: rgb.r, g: rgb.g, b: rgb.b, brightness: st.brightness }, cfg.payload || {}));
+  setStatus(res && res.ok ? 'Synced' : ((res && res.error) ? String(res.error).slice(0,32) : 'Error'), res && res.ok ? 'ok' : 'err');
+}
+function sched(){ clearTimeout(timer); timer = setTimeout(send, 100); }
+palette.forEach((h) => {
+  const b = document.createElement('button'); b.type='button'; b.className='dot'; b.style.background=h; b.title=h;
+  b.onclick = () => { st.hex = h; st.on = true; draw(); send(); };
+  $('c-swatches').append(b);
+});
+$('c-pick').oninput = (e) => { st.hex = e.target.value; st.on = true; draw(); sched(); };
+$('c-bright').oninput = (e) => { st.brightness = Number(e.target.value); st.on = true; draw(); sched(); };
+$('c-power').onclick = () => { st.on = !st.on; draw(); send(); };
+draw();
+</script>""",
+    },
+    {
+        "id": "thermostat",
+        "name": "Smart Thermostat Dial",
+        "category": "controls",
+        "description": "Climate control panel with target vs current temperature readout, +/- controls, HVAC mode selector (Heat/Cool/Auto/Off), and Inkling Action bridge.",
+        "default_config": {"title": "Thermostat", "target": 71, "current": 70, "min": 55, "max": 85, "unit": "°F", "mode": "Auto", "modes": ["Heat", "Cool", "Auto", "Off"], "action": "", "readAction": ""},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.dial{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px;border-radius:12px;background:var(--surface);border:1px solid var(--border)}
+.step-btn{width:46px;height:46px;border-radius:50%;font-size:22px;font-weight:700;cursor:pointer}
+.mid{text-align:center}
+.target{font:700 36px/1 Consolas,monospace;color:var(--accent)}
+.cur{font-size:12px;color:var(--muted);margin-top:4px}
+.modes{display:flex;gap:6px}.modes button{flex:1;font-size:12px;cursor:pointer}
+.modes button.active{background:rgba(163,232,223,.22);border-color:rgba(163,232,223,.55);color:#e8fffc;font-weight:600}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="th-title">Thermostat</strong><span class="pill" id="th-status">Ready</span></div>
+  <div class="dial">
+    <button class="step-btn" id="th-down" type="button" aria-label="Decrease temperature">−</button>
+    <div class="mid"><div class="target" id="th-target">71°F</div><div class="cur" id="th-cur">Current: 70°F · Auto</div></div>
+    <button class="step-btn" id="th-up" type="button" aria-label="Increase temperature">+</button>
+  </div>
+  <div class="modes" id="th-modes"></div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const minT = Number(cfg.min) || 55, maxT = Number(cfg.max) || 85, unit = cfg.unit || '°F';
+const modes = Array.isArray(cfg.modes) && cfg.modes.length ? cfg.modes : ['Heat', 'Cool', 'Auto', 'Off'];
+const actionName = String(cfg.action || '').trim(), readAction = String(cfg.readAction || '').trim();
+const st = window.inklingState.load({ target: Number(cfg.target) || 71, current: Number(cfg.current) || 70, mode: cfg.mode || modes[0] });
+const $ = (id) => document.getElementById(id);
+$('th-title').textContent = cfg.title || 'Thermostat';
+function setStatus(txt, cls){ const el=$('th-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+function draw(){
+  $('th-target').textContent = st.mode === 'Off' ? 'OFF' : (st.target + unit);
+  $('th-cur').textContent = 'Current: ' + st.current + unit + ' · ' + st.mode;
+  document.querySelectorAll('#th-modes button').forEach((b) => b.classList.toggle('active', b.dataset.m === st.mode));
+}
+async function send(){
+  window.inklingState.save(st);
+  if (!actionName || !window.inklingAction) { setStatus('Local', ''); return; }
+  setStatus('Applying…', '');
+  const res = await window.inklingAction(actionName, Object.assign({ target: st.target, mode: st.mode, unit }, cfg.payload || {}));
+  setStatus(res && res.ok ? 'Synced' : ((res && res.error) ? String(res.error).slice(0,32) : 'Error'), res && res.ok ? 'ok' : 'err');
+}
+modes.forEach((m) => {
+  const b = document.createElement('button'); b.type='button'; b.dataset.m = m; b.textContent = m;
+  b.onclick = () => { st.mode = m; draw(); send(); };
+  $('th-modes').append(b);
+});
+$('th-down').onclick = () => { st.target = Math.max(minT, st.target - 1); draw(); send(); };
+$('th-up').onclick = () => { st.target = Math.min(maxT, st.target + 1); draw(); send(); };
+draw();
+if (readAction && window.inklingAction) {
+  window.inklingAction(readAction, cfg.readPayload || {}).then((res) => {
+    if (res && res.ok) {
+      if (res.target !== undefined) st.target = Number(res.target);
+      if (res.current !== undefined) st.current = Number(res.current);
+      if (res.mode) st.mode = String(res.mode);
+      window.inklingState.save(st); draw(); setStatus('Live', 'ok');
+    }
+  });
+}
+</script>""",
+    },
+    {
+        "id": "media_remote",
+        "name": "Media & Volume Remote",
+        "category": "controls",
+        "description": "Transport deck (Prev, Play/Pause, Next, Stop, Mute) plus live volume slider wired to Windows media/audio APIs or network players (Spotify, Roku, Kodi, Sonos).",
+        "default_config": {"title": "Media Remote", "volume": 50, "muted": False, "action": "", "volumeAction": "", "readAction": ""},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.deck{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.deck button{padding:11px 6px;font-size:15px;cursor:pointer;border-radius:10px}
+.play{background:linear-gradient(135deg,#c8f6ea,#87d0c9);color:#13353d;border-color:transparent;font-weight:700}
+.vol{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border)}
+.vol input{flex:1;accent-color:#8ce8c2;border:0;background:transparent;padding:0}
+.vol-num{font:600 13px/1 Consolas,monospace;color:var(--accent);min-width:38px;text-align:right}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="mr-title">Media Remote</strong><span class="pill" id="mr-status">Ready</span></div>
+  <div class="deck">
+    <button type="button" data-cmd="prev" title="Previous">⏮</button>
+    <button type="button" data-cmd="play_pause" class="play" title="Play / Pause">⏯</button>
+    <button type="button" data-cmd="next" title="Next">⏭</button>
+    <button type="button" data-cmd="stop" title="Stop">⏹</button>
+  </div>
+  <div class="vol">
+    <button id="mr-mute" type="button" style="padding:5px 9px;font-size:13px">🔊</button>
+    <input id="mr-vol" type="range" min="0" max="100" value="50" aria-label="Volume">
+    <span class="vol-num" id="mr-vtxt">50%</span>
+  </div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const actionName = String(cfg.action || '').trim();
+const volAction = String(cfg.volumeAction || cfg.action || '').trim();
+const readAction = String(cfg.readAction || '').trim();
+const st = window.inklingState.load({ volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 50, muted: Boolean(cfg.muted) });
+const $ = (id) => document.getElementById(id);
+$('mr-title').textContent = cfg.title || 'Media Remote';
+function setStatus(txt, cls){ const el=$('mr-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+function draw(){ $('mr-vol').value = String(st.volume); $('mr-vtxt').textContent = st.muted ? 'MUTE' : (st.volume + '%'); $('mr-mute').textContent = st.muted ? '🔇' : '🔊'; }
+async function sendCmd(cmd, extra){
+  if (!actionName || !window.inklingAction) { setStatus(cmd, ''); return; }
+  setStatus('Sending…', '');
+  const res = await window.inklingAction(actionName, Object.assign({ command: cmd }, extra || {}));
+  setStatus(res && res.ok ? cmd : ((res && res.error) ? String(res.error).slice(0,30) : 'Error'), res && res.ok ? 'ok' : 'err');
+}
+let vTimer = null;
+async function sendVol(){
+  window.inklingState.save(st);
+  if (!volAction || !window.inklingAction) return;
+  const res = await window.inklingAction(volAction, { command: 'volume', value: st.volume, muted: st.muted });
+  if (res && res.ok) setStatus('Vol ' + st.volume + '%', 'ok');
+  else setStatus((res && res.error) ? String(res.error).slice(0,30) : 'Error', 'err');
+}
+document.querySelectorAll('[data-cmd]').forEach((b) => b.onclick = () => sendCmd(b.dataset.cmd));
+$('mr-mute').onclick = () => { st.muted = !st.muted; draw(); sendVol(); };
+$('mr-vol').oninput = (e) => { st.volume = Number(e.target.value); st.muted = false; draw(); clearTimeout(vTimer); vTimer = setTimeout(sendVol, 90); };
+draw();
+if (readAction && window.inklingAction) {
+  window.inklingAction(readAction, {}).then((res) => {
+    if (res && res.ok) {
+      if (res.value !== undefined) st.volume = Number(res.value);
+      if (res.muted !== undefined) st.muted = Boolean(res.muted);
+      draw(); setStatus('Live', 'ok');
+    }
+  });
+}
+</script>""",
+    },
+    {
+        "id": "status_monitor",
+        "name": "Live Telemetry & Status Monitor",
+        "category": "controls",
+        "description": "Auto-refreshing sensor & system telemetry dashboard (CPU/RAM/GPU, LAN service pings, Home Assistant sensors) powered by an Inkling readAction.",
+        "default_config": {"title": "Live Monitor", "readAction": "", "pollMs": 3000, "metrics": []},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
+.tile{padding:10px 11px;border-radius:10px;background:var(--surface);border:1px solid var(--border);display:flex;flex-direction:column;gap:3px}
+.k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.v{font:700 20px/1.2 Consolas,monospace;color:var(--accent)}
+.s{font-size:11px;color:var(--muted)}
+.tile.warn .v{color:#fde68a}.tile.err .v{color:#fca5a5}
+.foot{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="sm-title">Live Monitor</strong><button id="sm-refresh" type="button" style="font-size:12px;padding:4px 10px">Refresh</button></div>
+  <div class="grid" id="sm-grid"></div>
+  <div class="foot"><span id="sm-state">Idle</span><span id="sm-time">--:--:--</span></div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const readAction = String(cfg.readAction || cfg.action || '').trim();
+const pollMs = Number(cfg.pollMs) > 0 ? Math.max(1000, Number(cfg.pollMs)) : 0;
+const st = window.inklingState.load({ metrics: Array.isArray(cfg.metrics) ? cfg.metrics : [] });
+const $ = (id) => document.getElementById(id);
+$('sm-title').textContent = cfg.title || 'Live Monitor';
+function render(){
+  const g = $('sm-grid'); g.replaceChildren();
+  const list = st.metrics || [];
+  if (!list.length) {
+    const empty = document.createElement('div'); empty.className='tile'; empty.textContent = readAction ? 'Waiting for first reading…' : 'Link a readAction to stream live metrics.';
+    g.append(empty); return;
+  }
+  list.forEach((m) => {
+    const t = document.createElement('div'); t.className = 'tile' + (m.status === 'warn' ? ' warn' : m.status === 'err' ? ' err' : '');
+    const k = document.createElement('div'); k.className='k'; k.textContent = m.label || m.key || 'Metric';
+    const v = document.createElement('div'); v.className='v'; v.textContent = String(m.value ?? '—') + (m.unit || '');
+    t.append(k, v);
+    if (m.detail) { const s = document.createElement('div'); s.className='s'; s.textContent = m.detail; t.append(s); }
+    g.append(t);
+  });
+}
+async function poll(){
+  if (!readAction || !window.inklingAction) return;
+  $('sm-state').textContent = 'Refreshing…';
+  const res = await window.inklingAction(readAction, cfg.payload || {});
+  $('sm-time').textContent = new Date().toLocaleTimeString([], { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+  if (res && res.ok) {
+    if (Array.isArray(res.metrics)) st.metrics = res.metrics;
+    else {
+      const skip = new Set(['ok','action','duration_ms','stdout']);
+      const src = (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) ? res.data : res;
+      st.metrics = Object.entries(src).filter(([k]) => !skip.has(k)).map(([k, v]) => ({ label: k, value: typeof v === 'object' ? JSON.stringify(v) : v }));
+    }
+    window.inklingState.save(st); render();
+    $('sm-state').textContent = 'Live (' + (res.duration_ms || 0) + ' ms)';
+  } else {
+    $('sm-state').textContent = (res && res.error) ? String(res.error).slice(0, 48) : 'Error';
+  }
+}
+$('sm-refresh').onclick = poll;
+render();
+if (readAction) { poll(); if (pollMs) setInterval(poll, pollMs); }
+</script>""",
+    },
+    {
+        "id": "control_panel",
+        "name": "Composite Automation Control Panel",
+        "category": "controls",
+        "description": "Unified multi-widget control board mixing sliders, toggles, buttons, and live readouts in one card for room dashboards or PC control strips.",
+        "default_config": {"title": "Control Panel", "controls": []},
+        "html": r"""<style>
+.wrap{display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.pill.ok{color:#9ff3d1;border-color:rgba(140,232,194,.4)}.pill.err{color:#fca5a5;border-color:rgba(248,113,113,.45)}
+.stack{display:flex;flex-direction:column;gap:8px}
+.block{padding:10px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border);display:flex;flex-direction:column;gap:6px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.val{font:600 13px/1 Consolas,monospace;color:var(--accent)}
+input[type=range]{width:100%;accent-color:#8ce8c2;border:0;background:transparent;padding:0}
+.sw{position:relative;width:44px;height:24px;border-radius:99px;background:rgba(190,224,239,.18);border:1px solid var(--border);cursor:pointer;padding:0}
+.sw::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#dbeff7;transition:transform .16s}
+.sw.on{background:linear-gradient(135deg,#8ce8c2,#66adb4);border-color:transparent}.sw.on::after{transform:translateX(20px);background:#0c242b}
+.btn-row{display:flex;gap:6px;flex-wrap:wrap}.btn-row button{flex:1;min-width:80px;cursor:pointer}
+</style>
+<div class="wrap">
+  <div class="top"><strong id="cp-title">Control Panel</strong><span class="pill" id="cp-status">Ready</span></div>
+  <div class="stack" id="cp-stack"></div>
+</div>
+<script>
+const cfg = window.__INKLING_CONFIG__ || {};
+const controls = Array.isArray(cfg.controls) ? cfg.controls : [];
+const st = window.inklingState.load({ values: {} });
+const $ = (id) => document.getElementById(id);
+$('cp-title').textContent = cfg.title || 'Control Panel';
+function setStatus(txt, cls){ const el=$('cp-status'); el.textContent=txt; el.className='pill'+(cls?' '+cls:''); }
+async function run(act, payload){
+  if (!act || !window.inklingAction) { setStatus('Local', ''); return null; }
+  setStatus('Running…', '');
+  const res = await window.inklingAction(act, payload || {});
+  setStatus(res && res.ok ? 'Synced' : ((res && res.error) ? String(res.error).slice(0,34) : 'Error'), res && res.ok ? 'ok' : 'err');
+  return res;
+}
+controls.forEach((c, idx) => {
+  const id = c.id || ('ctl_' + idx);
+  const block = document.createElement('div'); block.className = 'block';
+  const kind = String(c.type || 'button').toLowerCase();
+  if (kind === 'slider') {
+    const unit = c.unit !== undefined ? String(c.unit) : '%';
+    let cur = st.values[id] !== undefined ? Number(st.values[id]) : (Number(c.value) || 0);
+    const row = document.createElement('div'); row.className = 'row';
+    const lb = document.createElement('span'); lb.textContent = c.label || 'Slider';
+    const valEl = document.createElement('span'); valEl.className = 'val'; valEl.textContent = cur + unit;
+    row.append(lb, valEl);
+    const inp = document.createElement('input'); inp.type='range'; inp.min=String(c.min ?? 0); inp.max=String(c.max ?? 100); inp.step=String(c.step ?? 1); inp.value=String(cur);
+    let tm = null;
+    inp.oninput = (e) => { cur = Number(e.target.value); st.values[id] = cur; valEl.textContent = cur + unit; window.inklingState.save(st); clearTimeout(tm); tm = setTimeout(() => run(c.action, Object.assign({ id, value: cur }, c.payload || {})), 90); };
+    block.append(row, inp);
+    if (c.readAction && window.inklingAction) {
+      window.inklingAction(c.readAction, c.readPayload || {}).then((r) => {
+        if (r && r.ok && r.value !== undefined) { cur = Number(r.value); inp.value = String(cur); valEl.textContent = cur + unit; }
+      });
+    }
+  } else if (kind === 'toggle') {
+    let on = st.values[id] !== undefined ? Boolean(st.values[id]) : Boolean(c.on ?? c.value);
+    const row = document.createElement('div'); row.className = 'row';
+    const lb = document.createElement('span'); lb.textContent = c.label || 'Toggle';
+    const sw = document.createElement('button'); sw.type='button'; sw.className = 'sw' + (on ? ' on' : '');
+    sw.onclick = async () => { on = !on; st.values[id] = on; sw.className = 'sw' + (on ? ' on' : ''); window.inklingState.save(st); await run(c.action, Object.assign({ id, on, value: on }, c.payload || {})); };
+    row.append(lb, sw); block.append(row);
+    if (c.readAction && window.inklingAction) {
+      window.inklingAction(c.readAction, c.readPayload || {}).then((r) => {
+        if (r && r.ok && (r.on !== undefined || r.muted !== undefined)) { on = Boolean(r.on ?? r.muted); sw.className = 'sw' + (on ? ' on' : ''); }
+      });
+    }
+  } else if (kind === 'buttons' && Array.isArray(c.buttons)) {
+    if (c.label) { const lb = document.createElement('div'); lb.style.fontSize='12px'; lb.style.color='var(--muted)'; lb.textContent = c.label; block.append(lb); }
+    const br = document.createElement('div'); br.className = 'btn-row';
+    c.buttons.forEach((b) => {
+      const btn = document.createElement('button'); btn.type='button'; btn.textContent = (b.icon ? b.icon + ' ' : '') + (b.label || 'Run');
+      btn.onclick = () => run(b.action || c.action, b.payload || { button: b.label });
+      br.append(btn);
+    });
+    block.append(br);
+  } else {
+    const row = document.createElement('div'); row.className = 'row';
+    const lb = document.createElement('span'); lb.textContent = c.label || 'Action';
+    const btn = document.createElement('button'); btn.type='button'; btn.textContent = c.buttonLabel || 'Run';
+    btn.onclick = () => run(c.action, Object.assign({ id }, c.payload || {}));
+    row.append(lb, btn); block.append(row);
+  }
+  $('cp-stack').append(block);
+});
+</script>""",
+    },
 ]
 
 APPLET_PRESETS_BY_ID: dict[str, dict[str, Any]] = {p["id"]: p for p in APPLET_PRESETS}

@@ -5,9 +5,25 @@ from inkling_server.applet_presets import APPLET_PRESETS, get_applet_preset, lis
 
 class AppletPresetsTest(unittest.TestCase):
     def test_all_presets_self_contained_offline_and_valid(self):
-        self.assertGreaterEqual(len(APPLET_PRESETS), 10)
+        self.assertGreaterEqual(len(APPLET_PRESETS), 20)
         ids = [p["id"] for p in APPLET_PRESETS]
         self.assertEqual(len(ids), len(set(ids)))
+        expected = {
+            "timer",
+            "stopwatch",
+            "pomodoro",
+            "todo",
+            "calculator",
+            "slider",
+            "toggle",
+            "button_pad",
+            "color_picker",
+            "thermostat",
+            "media_remote",
+            "status_monitor",
+            "control_panel",
+        }
+        self.assertTrue(expected.issubset(set(ids)))
         for preset in APPLET_PRESETS:
             with self.subTest(preset=preset["id"]):
                 self.assertTrue(preset["name"])
@@ -15,6 +31,8 @@ class AppletPresetsTest(unittest.TestCase):
                 html = preset["html"]
                 self.assertIn("__INKLING_CONFIG__", html)
                 self.assertIn("inklingState", html)
+                if preset.get("category") == "controls":
+                    self.assertIn("inklingAction", html)
                 # Ensure 100% offline with zero external CDN links
                 self.assertNotIn("http://", html)
                 self.assertNotIn("https://", html)
