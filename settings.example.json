@@ -1,0 +1,48 @@
+{
+  "load": {
+    "model_path": "~/models/Inkling-2-Mini",
+    "context_length": 1048576,
+    "gpu_memory_fraction": 1.0
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "max_tokens": 1048576,
+    "reasoning_effort": "low",
+    "context_compaction": true,
+    "compaction_threshold": 0.8,
+    "compaction_keep_turns": 3,
+    "response_format": "text",
+    "json_schema": "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}"
+  },
+  "mcp_servers": [],
+  "voice": {
+    "tts_engine": "magpie",
+    "tts_model_path": "~/models/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    "tts_speaker": "Ryan",
+    "tts_language": "English",
+    "tts_instruct": "",
+    "magpie_voice": "Aria",
+    "magpie_language": "en-US",
+    "magpie_speed": 1.4,
+    "kokoro_voice": "af_heart",
+    "kokoro_speed": 1.0,
+    "stt_model_path": "~/models/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.q8_0.gguf",
+    "stt_right_context": 1,
+    "auto_speak": false,
+    "dialog_mode": false,
+    "thinking_fillers": true,
+    "auto_send_voice": false,
+    "wake_enabled": false,
+    "wake_word": "computer",
+    "wake_sensitivity": 0.35
+  },
+  "search": {
+    "provider": "duckduckgo",
+    "max_results": 5,
+    "safesearch": "moderate",
+    "tavily_api_key": "",
+    "brave_api_key": "",
+    "searxng_url": "http://127.0.0.1:8888"
+  }
+}

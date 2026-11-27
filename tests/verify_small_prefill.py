@@ -8,17 +8,17 @@ It does not establish numerical equivalence for the full checkpoint.
 import re
 
 import torch
-from gguf import GGUFReader
 from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
 
 from inkling_server.clipping import install_clipping
 from inkling_server.convolution import install_short_convolutions
-from inkling_server.experts import install_decode_dispatch
+from inkling_server.experts import install_quantized_experts
 from inkling_server.message_gate import install_message_gates
 from inkling_server.norms import install_fused_norms
 from inkling_server.residual import install_attention_residuals
 from inkling_server.settings import LoadSettings
-from inkling_server.weight_map import map_name
+from inkling_server.weight_map import map_safetensors_key
+from inkling_server.weights import _read_safetensors_header, resolve_checkpoint_files
 
 
 def layer_pattern(name):
@@ -38,12 +38,14 @@ def build_model():
         num_experts_per_tok=2, layer_types=["hybrid_sliding", "hybrid"] * 3, eos_token_id=1,
     )
     model = Inkling2LoopForCausalLM(config).eval().cuda()
-    reader = GGUFReader(LoadSettings().model_path)
     kinds = {}
-    for tensor in reader.tensors:
-        name = map_name(tensor.name)
-        if name:
-            kinds[layer_pattern(name)] = tensor.tensor_type.name
+    for shard in resolve_checkpoint_files(LoadSettings().model_path):
+        with open(shard, "rb", buffering=0) as handle:
+            header, _ = _read_safetensors_header(handle)
+        for key, meta in header.items():
+            mapped = map_safetensors_key(key)
+            if mapped and mapped[0] == "text":
+                kinds[layer_pattern(mapped[1])] = meta["dtype"]
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             kind = kinds.get(layer_pattern(name))
@@ -74,7 +76,7 @@ def main():
     model = build_model()
     tokens = torch.randint(0, 256, (1, 20), device="cuda")
     compare(model, tokens, "reference")
-    for install in (install_decode_dispatch, install_fused_norms, install_short_convolutions,
+    for install in (install_quantized_experts, install_fused_norms, install_short_convolutions,
                     install_attention_residuals, install_message_gates, install_clipping):
         install(model)
     compare(model, tokens, "optimized")

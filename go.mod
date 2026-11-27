@@ -1,0 +1,22 @@
+module inkling-studio
+
+go 1.27.0
+
+require (
+	github.com/monstercameron/GoWebComponents/v8 v8.0.0
+	github.com/wailsapp/wails/v3 v3.0.0-alpha.74
+)
+
+replace github.com/wailsapp/wails/v3 => github.com/monstercameron/wails/v3 v3.0.0-beta.18.0.20261126150553-69879a33bfb3
+
+require (
+	github.com/coder/websocket v1.8.14 // indirect
+	github.com/ebitengine/purego v0.11.1 // indirect
+	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
+	github.com/go-ole/go-ole v1.3.0 // indirect
+	github.com/godbus/dbus/v5 v5.2.2 // indirect
+	github.com/x448/float16 v0.8.4 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
+)

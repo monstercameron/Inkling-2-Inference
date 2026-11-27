@@ -158,6 +158,21 @@ class ServiceConcurrencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.state, "unloaded")
         self.assertIsNone(service.engine)
 
+    async def test_concurrent_generation_settings_writes_are_atomic(self):
+        service = ModelService()
+        with tempfile.TemporaryDirectory() as directory:
+            service.settings_path = Path(directory) / "settings.json"
+            async def save(tokens):
+                updated = service.settings.model_copy(deep=True)
+                updated.generation.max_tokens = tokens
+                return await service.update_settings(updated)
+
+            results = await asyncio.gather(*(save(100 + i) for i in range(16)))
+            self.assertEqual(len(results), 16)
+            saved = service.settings.model_validate_json(service.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved.generation.max_tokens, service.settings.generation.max_tokens)
+            self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

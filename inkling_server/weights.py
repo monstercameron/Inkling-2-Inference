@@ -1,13 +1,69 @@
-"""Load the local GGUF weights into a CUDA-resident PyTorch model."""
+"""Streamed bounded-buffer loader for official Inkling 2 Mini NVFP4/MXFP8 safetensors."""
 
-import numpy as np
+import json
+import struct
+from pathlib import Path
+
 import torch
-from gguf import GGUFReader
-from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+from transformers import Inkling2LoopConfig, Inkling2LoopForCausalLM
+from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel, Inkling2VisionRotaryEmbedding
 
-from .quantization import BLOCK_FORMATS, dequantize_file_gpu, read_file_gpu
 from .errors import ModelLoadCancelled
-from .weight_map import map_name
+from .quantization import read_file_gpu, swizzle_block_scales_32_4_4
+from .weight_map import map_safetensors_key
+
+
+SAFETENSORS_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I32": torch.int32,
+    "I64": torch.int64,
+}
+
+
+def resolve_checkpoint_files(path: str | Path) -> list[Path]:
+    """Resolve a checkpoint directory, index file, or single safetensors file to shard paths."""
+    target = Path(path)
+    if target.is_file():
+        if target.suffix == ".safetensors":
+            return [target]
+        if target.name.endswith(".index.json"):
+            index = json.loads(target.read_text(encoding="utf-8"))
+            shards = sorted(set(index["weight_map"].values()))
+            return [target.parent / shard for shard in shards]
+        raise ValueError(f"Unsupported checkpoint file: {target}. Select a safetensors checkpoint directory or file.")
+    if target.is_dir():
+        index_file = target / "model.safetensors.index.json"
+        if index_file.is_file():
+            index = json.loads(index_file.read_text(encoding="utf-8"))
+            shards = sorted(set(index["weight_map"].values()))
+            return [target / shard for shard in shards]
+        single = target / "model.safetensors"
+        if single.is_file():
+            return [single]
+        shards = sorted(p for p in target.glob("model-*.safetensors") if p.is_file())
+        if shards:
+            return shards
+        raise FileNotFoundError(f"No model safetensors files found in {target}")
+    raise FileNotFoundError(f"Checkpoint path not found: {target}")
+
+
+def _read_safetensors_header(file) -> tuple[dict, int]:
+    file.seek(0)
+    raw_len = file.read(8)
+    if len(raw_len) != 8:
+        raise EOFError("Incomplete safetensors header length.")
+    header_len = struct.unpack("<Q", raw_len)[0]
+    raw_header = file.read(header_len)
+    if len(raw_header) != header_len:
+        raise EOFError("Incomplete safetensors header.")
+    header = json.loads(raw_header.decode("utf-8"))
+    header.pop("__metadata__", None)
+    return header, 8 + header_len
 
 
 def _set_parameter(model, name, tensor):
@@ -16,142 +72,199 @@ def _set_parameter(model, name, tensor):
     setattr(module, parameter_name, torch.nn.Parameter(tensor, requires_grad=False))
 
 
-def _read_compact_expert(file, source, expected_shape, cancel=None, progress=None):
-    """Read a supported expert tensor in its packed GPU representation."""
-    shape = tuple(int(n) for n in reversed(source.shape))
-    if shape != tuple(expected_shape) or len(shape) != 3:
-        raise ValueError(f"Unexpected expert shape for {source.name}: {shape}")
-    kind = int(source.tensor_type)
-    if source.name.endswith("ffn_gate_up_exps.weight"):
-        allowed = (12,)
-    elif source.name.endswith("ffn_down_exps.weight"):
-        allowed = (6, 8)
+def _deinterleave_dim1(tensor: torch.Tensor) -> torch.Tensor:
+    """Apply HF Interleave(dim=1): convert [gate_0, up_0, gate_1, up_1, ...] rows to [gate..., up...]."""
+    shape = list(tensor.shape)
+    shape[1:2] = [shape[1] // 2, 2]
+    return tensor.reshape(shape).transpose(1, 2).reshape(tensor.shape).contiguous()
+
+
+def _install_layer_experts(layer_module, entries: dict[str, torch.Tensor]):
+    """Attach native NVFP4 or MXFP8 weights and pre-swizzled block scales to an expert module."""
+    experts = layer_module.mlp.experts
+    w13 = entries["w13_weight"]
+    w13_scale = entries["w13_weight_scale"]
+    w2 = entries["w2_weight"]
+    w2_scale = entries["w2_weight_scale"]
+
+    # De-interleave w13 rows once at load time so scaled_mm outputs [gate, up] directly.
+    w13 = _deinterleave_dim1(w13)
+    w13_scale = _deinterleave_dim1(w13_scale)
+
+    # Free placeholder meta parameters so only quantized weights live on the module.
+    if hasattr(experts, "gate_up_proj"):
+        del experts.gate_up_proj
+    if hasattr(experts, "down_proj"):
+        del experts.down_proj
+
+    if "w13_weight_amax" in entries:
+        experts.quant_format = "nvfp4"
+        experts.register_buffer("w13_weight", w13.view(torch.float4_e2m1fn_x2), persistent=False)
+        experts.register_buffer("w13_scale", swizzle_block_scales_32_4_4(w13_scale), persistent=False)
+        w13_factor = (entries["w13_weight_amax"].float() / entries["w13_weight_outer_scale_denominator"].float()).contiguous()
+        experts.register_buffer("w13_factor", w13_factor, persistent=False)
+
+        experts.register_buffer("w2_weight", w2.view(torch.float4_e2m1fn_x2), persistent=False)
+        experts.register_buffer("w2_scale", swizzle_block_scales_32_4_4(w2_scale), persistent=False)
+        w2_factor = (entries["w2_weight_amax"].float() / entries["w2_weight_outer_scale_denominator"].float()).contiguous()
+        experts.register_buffer("w2_factor", w2_factor, persistent=False)
     else:
-        raise ValueError(f"Not a supported expert tensor: {source.name}")
-    if kind not in allowed:
-        raise ValueError(f"Unsupported compact expert format {kind} for {source.name}")
-    block_size, encoded_size = BLOCK_FORMATS[kind]
-    experts, rows, columns = shape
-    if columns % block_size:
-        raise ValueError(f"Expert rows in {source.name} do not contain whole blocks")
-    packed_shape = (experts, rows, columns // block_size * encoded_size)
-    if source.n_bytes != packed_shape[0] * packed_shape[1] * packed_shape[2]:
-        raise ValueError(f"Unexpected compact tensor size for {source.name}")
-    return read_file_gpu(file, source.data_offset, source.n_bytes, cancel=cancel,
-                         progress=progress).reshape(packed_shape)
+        experts.quant_format = "mxfp8"
+        experts.register_buffer("w13_weight", w13.contiguous(), persistent=False)
+        experts.register_buffer("w13_scale", swizzle_block_scales_32_4_4(w13_scale.view(torch.float8_e8m0fnu)), persistent=False)
+
+        experts.register_buffer("w2_weight", w2.contiguous(), persistent=False)
+        experts.register_buffer("w2_scale", swizzle_block_scales_32_4_4(w2_scale.view(torch.float8_e8m0fnu)), persistent=False)
 
 
-def load_text_model(path: str, progress=None, cancel=None, *, compact_experts=False):
-    """Load text weights; compact experts are experimental and disabled by default."""
-    reader = GGUFReader(path)
-    if reader.get_field("general.architecture").contents() != "inkling2_loop":
-        raise ValueError("The selected model is not an Inkling 2 loop GGUF.")
-    config = Inkling2LoopTextConfig()
-    required = {
-        "block_count": config.num_hidden_layers,
-        "embedding_length": config.hidden_size,
-        "expert_count": config.n_routed_experts,
-        "expert_used_count": config.num_experts_per_tok,
-        "expert_feed_forward_length": config.moe_intermediate_size,
-        "attention.sliding_window": config.sliding_window_size,
-        "loop.start": config.loop_layer_index_start,
-        "loop.end": config.loop_layer_index_end,
-        "loop.count": config.loop_num_passes,
-        "loop.gate_rank": config.loop_gate_rank,
-    }
-    for suffix, expected_value in required.items():
-        field = reader.get_field("inkling2_loop." + suffix)
-        if field is None or field.contents() != expected_value:
-            raise ValueError(f"Unsupported model configuration for {suffix}; expected {expected_value}.")
-    with torch.device("meta"):
-        model = Inkling2LoopForCausalLM(config)
-    expected = model.state_dict()
-    loaded = set()
-    query_layers = set()
-    loop_queries = torch.empty((12, 4, config.hidden_size), dtype=torch.float32, device="cuda")
-    total_bytes = sum(int(source.n_bytes) for source in reader.tensors)
+def load_checkpoint(path: str | Path, assets: Path, *, progress=None, cancel=None):
+    """Stream official NVFP4/MXFP8 safetensors into GPU-resident text and vision models."""
+    shards = resolve_checkpoint_files(path)
+    config_source = Path(path) if (Path(path).is_dir() and (Path(path) / "config.json").is_file()) else assets
+    full_config = Inkling2LoopConfig.from_pretrained(config_source, local_files_only=True)
+    text_config = full_config.text_config
+    vision_config = full_config.vision_config
+
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("meta"):
+            text_model = Inkling2LoopForCausalLM(text_config)
+            vision_model = Inkling2VisionModel(vision_config)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    expected_text = text_model.state_dict()
+    expected_vision = vision_model.state_dict()
+    loaded_text = set()
+    loaded_vision = set()
+    message_queries = {}
+    layer_experts: dict[int, dict[str, torch.Tensor]] = {}
+
+    shard_headers = []
+    total_bytes = 0
+    for shard in shards:
+        with open(shard, "rb", buffering=0) as file:
+            header, data_base = _read_safetensors_header(file)
+        shard_headers.append((shard, header, data_base))
+        total_bytes += sum(entry["data_offsets"][1] - entry["data_offsets"][0] for entry in header.values())
+
     completed_bytes = 0
     if progress:
         progress(0, total_bytes)
 
-    with open(path, "rb", buffering=0) as file:
-        for index, source in enumerate(reader.tensors):
-            if cancel is not None and cancel.is_set():
-                # Drop GPU references before unwinding into the service.
-                model = None
-                loop_queries = None
-                if "value" in locals():
-                    value = None
-                raise ModelLoadCancelled("Model loading was cancelled.")
-            target = map_name(source.name)
-            if target is None or target not in expected:
-                raise ValueError(f"No model parameter matches GGUF tensor {source.name}")
-            kind = int(source.tensor_type)
-            shape = tuple(int(n) for n in reversed(source.shape))
-            is_compact = compact_experts and target.endswith(("mlp.experts.gate_up_proj", "mlp.experts.down_proj"))
-            if is_compact:
-                try:
-                    value = _read_compact_expert(file, source, expected[target].shape, cancel=cancel,
-                                                 progress=(lambda current: progress(completed_bytes + current, total_bytes)) if progress else None)
-                except ModelLoadCancelled:
-                    model = None
-                    loop_queries = None
-                    if "value" in locals():
-                        value = None
-                    raise
-            elif kind in BLOCK_FORMATS:
-                try:
-                    value = dequantize_file_gpu(file, source.data_offset, source.n_bytes, kind, cancel=cancel,
-                                                progress=(lambda current: progress(completed_bytes + current, total_bytes)) if progress else None).reshape(shape)
-                except ModelLoadCancelled:
-                    model = None
-                    loop_queries = None
-                    if "value" in locals():
-                        value = None
-                    raise
-            elif kind in (0, 1):
-                file.seek(source.data_offset)
-                data = file.read(source.n_bytes)
-                if len(data) != source.n_bytes:
-                    raise EOFError(f"The GGUF tensor {source.name} is incomplete")
-                dtype = np.float32 if kind == 0 else np.float16
-                value = torch.from_numpy(np.frombuffer(data, dtype=dtype).copy().reshape(shape)).to("cuda")
-            else:
-                raise ValueError(f"Unsupported tensor format {source.tensor_type} in {source.name}")
+    for shard, header, data_base in shard_headers:
+        with open(shard, "rb", buffering=0) as file:
+            for name, meta in header.items():
+                if cancel is not None and cancel.is_set():
+                    text_model = vision_model = None
+                    layer_experts.clear()
+                    message_queries.clear()
+                    raise ModelLoadCancelled("Model loading was cancelled.")
+                mapped = map_safetensors_key(name)
+                if mapped is None:
+                    raise ValueError(f"Unrecognized safetensors key: {name}")
+                group, target = mapped
+                dtype_name = meta["dtype"]
+                if dtype_name not in SAFETENSORS_DTYPES:
+                    raise ValueError(f"Unsupported safetensors dtype {dtype_name} for {name}")
+                dtype = SAFETENSORS_DTYPES[dtype_name]
+                shape = tuple(int(dim) for dim in meta["shape"])
+                start_off, end_off = meta["data_offsets"]
+                n_bytes = end_off - start_off
 
-            if source.name.endswith("loop_msg_query.weight"):
-                layer = int(source.name.split(".")[1])
-                loop_queries[layer - 6].copy_(value)
-                query_layers.add(layer)
-                loaded.add(target)
-                completed_bytes += int(source.n_bytes)
+                try:
+                    raw = read_file_gpu(
+                        file, data_base + start_off, n_bytes, cancel=cancel,
+                        progress=(lambda current: progress(completed_bytes + current, total_bytes)) if progress else None,
+                    )
+                except ModelLoadCancelled:
+                    text_model = vision_model = None
+                    layer_experts.clear()
+                    message_queries.clear()
+                    raise
+
+                tensor = raw.view(dtype).reshape(shape)
+                del raw
+
+                if group == "text":
+                    if target not in expected_text:
+                        raise ValueError(f"Unexpected text parameter {target} from {name}")
+                    if target == "lm_head.weight":
+                        tensor = tensor[:text_config.unpadded_vocab_size].contiguous()
+                    if tuple(tensor.shape) != tuple(expected_text[target].shape):
+                        raise ValueError(f"{name} has shape {tuple(tensor.shape)} but {target} requires {tuple(expected_text[target].shape)}")
+                    expected_dtype = expected_text[target].dtype
+                    if tensor.dtype != expected_dtype:
+                        tensor = tensor.to(expected_dtype)
+                    _set_parameter(text_model, target, tensor)
+                    loaded_text.add(target)
+                elif group == "vision":
+                    if target not in expected_vision:
+                        raise ValueError(f"Unexpected vision parameter {target} from {name}")
+                    if tuple(tensor.shape) != tuple(expected_vision[target].shape):
+                        raise ValueError(f"{name} has shape {tuple(tensor.shape)} but {target} requires {tuple(expected_vision[target].shape)}")
+                    expected_dtype = expected_vision[target].dtype
+                    if tensor.dtype != expected_dtype:
+                        tensor = tensor.to(expected_dtype)
+                    _set_parameter(vision_model, target, tensor)
+                    loaded_vision.add(target)
+                elif group == "message_query":
+                    message_queries[target] = tensor
+                elif group == "expert":
+                    layer_str, field = target.split(".", 1)
+                    layer_idx = int(layer_str)
+                    bucket = layer_experts.setdefault(layer_idx, {})
+                    bucket[field] = tensor
+                    # Finalize each layer as soon as all its expert tensors arrive to keep peak memory flat.
+                    required_nvfp4 = {
+                        "w13_weight", "w13_weight_scale", "w13_weight_amax", "w13_weight_outer_scale_denominator",
+                        "w2_weight", "w2_weight_scale", "w2_weight_amax", "w2_weight_outer_scale_denominator",
+                    }
+                    required_mxfp8 = {"w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"}
+                    is_nvfp4 = "w13_weight_amax" in bucket or "w2_weight_amax" in bucket or (
+                        "w13_weight" in bucket and bucket["w13_weight"].dtype == torch.uint8
+                    )
+                    if is_nvfp4 and required_nvfp4.issubset(bucket):
+                        _install_layer_experts(text_model.model.layers[layer_idx], bucket)
+                        layer_experts.pop(layer_idx)
+                        loaded_text.add(f"model.layers.{layer_idx}.mlp.experts.gate_up_proj")
+                        loaded_text.add(f"model.layers.{layer_idx}.mlp.experts.down_proj")
+                    elif not is_nvfp4 and required_mxfp8.issubset(bucket):
+                        _install_layer_experts(text_model.model.layers[layer_idx], bucket)
+                        layer_experts.pop(layer_idx)
+                        loaded_text.add(f"model.layers.{layer_idx}.mlp.experts.gate_up_proj")
+                        loaded_text.add(f"model.layers.{layer_idx}.mlp.experts.down_proj")
+
+                completed_bytes += n_bytes
                 if progress:
                     progress(completed_bytes, total_bytes)
-                continue
-            if source.name.endswith("attn_rel_bias.weight"):
-                value = value.T.to(torch.bfloat16).contiguous()
-            elif target.endswith("sconv.static_weight"):
-                value = value.T.flip(0).contiguous()
-            elif target.endswith("conv1d.weight"):
-                value = value.unsqueeze(1)
-            elif target == "lm_head.weight":
-                value = value[:config.unpadded_vocab_size]
-            if not is_compact and tuple(value.shape) != tuple(expected[target].shape):
-                raise ValueError(f"{source.name} has shape {tuple(value.shape)} but {target} requires {tuple(expected[target].shape)}")
-            _set_parameter(model, target, value)
-            if is_compact:
-                parent, _, parameter_name = target.rpartition(".")
-                setattr(model.get_submodule(parent), parameter_name + "_kind", kind)
-            loaded.add(target)
-            completed_bytes += int(source.n_bytes)
-            if progress:
-                progress(completed_bytes, total_bytes)
 
-    if query_layers != set(range(6, 18)):
-        raise ValueError("The GGUF is missing one or more cross-pass message queries.")
-    _set_parameter(model, "model.message_input.query", loop_queries)
-    missing = set(expected) - loaded
-    if missing:
-        raise ValueError(f"Model is missing parameters: {sorted(missing)}")
-    model.eval()
-    return model
+    if layer_experts:
+        raise ValueError(f"Incomplete quantized expert tensors for layers: {sorted(layer_experts)}")
+
+    # Merge middle-cycle cross-pass message queries into [num_loop_layers, 4, hidden_size].
+    q_key = "model.llm.middle_cycle_cross_pass_queries"
+    kv_key = "model.llm.middle_cycle_cross_pass_kv_queries"
+    if q_key not in message_queries or kv_key not in message_queries:
+        raise ValueError("Checkpoint is missing cross-pass message queries.")
+    queries = message_queries[q_key].unflatten(0, (-1, 2))
+    kv_queries = message_queries[kv_key].unflatten(0, (-1, 2))
+    merged = torch.cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1).contiguous()
+    if tuple(merged.shape) != tuple(expected_text["model.message_input.query"].shape):
+        raise ValueError(f"Merged message queries shape {tuple(merged.shape)} does not match {tuple(expected_text['model.message_input.query'].shape)}")
+    _set_parameter(text_model, "model.message_input.query", merged)
+    loaded_text.add("model.message_input.query")
+
+    missing_text = set(expected_text) - loaded_text
+    if missing_text:
+        raise ValueError(f"Text model is missing parameters: {sorted(missing_text)}")
+    missing_vision = set(expected_vision) - loaded_vision
+    if missing_vision:
+        raise ValueError(f"Vision model is missing parameters: {sorted(missing_vision)}")
+
+    # Rotary frequencies are non-persistent buffers and must be materialized after meta initialization.
+    vision_model.rotary_emb = Inkling2VisionRotaryEmbedding(vision_config).to("cuda")
+    text_model.eval()
+    vision_model.eval()
+    return text_model, vision_model

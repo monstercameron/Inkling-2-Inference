@@ -1,0 +1,102 @@
+package domain
+
+import (
+	"math"
+	"strings"
+	"testing"
+)
+
+func TestMarkdownParsesHeadingsTablesCodeAndApplets(t *testing.T) {
+	src := "# Hello\n\nSome **bold** and `code` with [link](https://example.com).\n\n| Name | Score |\n| --- | --- |\n| Go | 10 |\n| Py | 9 |\n\n```go\nfmt.Println(\"hi\")\n```\n\n```chart\n{\"type\":\"bar\",\"title\":\"Demo\",\"data\":{\"labels\":[\"A\",\"B\"],\"datasets\":[{\"label\":\"V\",\"data\":[3,7]}]}}\n```"
+	blocks := ParseMarkdown(src)
+	if len(blocks) != 5 {
+		t.Fatalf("expected 5 blocks, got %d", len(blocks))
+	}
+	if blocks[0].Kind != BlockHeading || blocks[0].Level != 1 {
+		t.Fatalf("expected H1, got %+v", blocks[0])
+	}
+	if blocks[2].Kind != BlockTable || len(blocks[2].Headers) != 2 || len(blocks[2].Rows) != 2 {
+		t.Fatalf("expected 2x2 table, got %+v", blocks[2])
+	}
+	doc := BuildAppletSrcDoc(blocks[4].Raw, blocks[4].Lang)
+	if !strings.Contains(doc, "<svg") || !strings.Contains(doc, "Demo") {
+		t.Fatalf("expected SVG chart document, got %s", doc)
+	}
+}
+
+func TestVoiceBargeInDecisionsAndSentenceSplit(t *testing.T) {
+	text := "Hello there! ```python\nprint('skip me.')\n``` Next sentence. Trailing"
+	sents, cursor := ExtractSpeakableSentences(text, 0, false)
+	if len(sents) != 2 || sents[0] != "Hello there!" || sents[1] != "Next sentence." {
+		t.Fatalf("unexpected sentences: %+v", sents)
+	}
+	rest, _ := ExtractSpeakableSentences(text, cursor, true)
+	if len(rest) != 1 || rest[0] != "Trailing" {
+		t.Fatalf("unexpected flushed remainder: %+v", rest)
+	}
+
+	if ResolveBargeInDecision("") != BargeInResumeAudio || ResolveBargeInDecision("never mind") != BargeInResumeAudio || ResolveBargeInDecision("keep going") != BargeInResumeAudio {
+		t.Fatal("expected disengage/empty to resume audio")
+	}
+	if ResolveBargeInDecision("stop") != BargeInStopOnly || ResolveBargeInDecision("please be quiet.") != BargeInStopOnly {
+		t.Fatal("expected stop phrases to return BargeInStopOnly")
+	}
+	if ResolveBargeInDecision("Actually summarize in 3 bullets") != BargeInInterruptSend {
+		t.Fatal("expected real prompt to interrupt and send")
+	}
+}
+
+func TestChatDomainThreadOperationsAndAttachments(t *testing.T) {
+	imgs := make([]Attachment, 12)
+	for i := range imgs {
+		imgs[i] = Attachment{ID: "i", Kind: "image", Name: "pic.png", DataURL: "data:image/png;base64,AA"}
+	}
+	merged, dropped := MergeAttachments(nil, imgs)
+	if len(merged) != MaxImageAttachments || dropped != 2 {
+		t.Fatalf("expected 10 images + 2 dropped, got len=%d dropped=%d", len(merged), dropped)
+	}
+
+	th := Thread{
+		ID:    "t1",
+		Title: "Demo",
+		Messages: []ChatMessage{
+			{ID: "u1", Role: "user", Content: "Hi"},
+			{ID: "a1", Role: "assistant", Content: "Hello!"},
+			{ID: "u2", Role: "user", Content: "Second"},
+			{ID: "a2", Role: "assistant", Content: "Answer"},
+		},
+	}
+	trimmed, ok := TrimMessagesForRetry(th.Messages, "a1")
+	if !ok || len(trimmed) != 1 || trimmed[0].ID != "u1" {
+		t.Fatalf("unexpected retry trim: %+v", trimmed)
+	}
+	forked, ok := ForkThreadAt(th, "a1", "t2", 1234)
+	if !ok || len(forked.Messages) != 2 || forked.ID != "t2" {
+		t.Fatalf("unexpected fork: %+v", forked)
+	}
+	sys := BuildSystemMessages("You are Inkling.", "Prefers Go.", ComposerOptions{DialogMode: true}, true, true, false, BrowserState{})
+	if len(sys) < 4 {
+		t.Fatalf("expected system messages for persona, memory, search, fs, dialog; got %d", len(sys))
+	}
+}
+
+func TestWakeGatePrerollAndHangover(t *testing.T) {
+	g := NewWakeGate(16000)
+	quiet := make([]float32, WakeFrameSamples*2)
+	if evts := g.Process(quiet); len(evts) != 0 {
+		t.Fatalf("expected 0 events on silence, got %d", len(evts))
+	}
+	loud := make([]float32, WakeFrameSamples)
+	for i := range loud {
+		loud[i] = float32(0.25 * math.Sin(float64(i)*0.2))
+	}
+	evts := g.Process(loud)
+	if len(evts) != 4 || evts[0].Type != "gate_open" || evts[1].Type != "audio" {
+		t.Fatalf("unexpected wake gate open events: %d", len(evts))
+	}
+	tail := make([]float32, WakeFrameSamples*WakeHangoverFrames)
+	tailEvts := g.Process(tail)
+	if len(tailEvts) == 0 || tailEvts[len(tailEvts)-1].Type != "silence" {
+		t.Fatal("expected trailing silence event after hangover")
+	}
+}

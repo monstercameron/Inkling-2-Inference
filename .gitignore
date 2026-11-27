@@ -1,26 +1,51 @@
 # Local runtimes and dependency installs
 .venv/
+venv/
+engines/
 node_modules/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
+coverage/
 
-# Local settings, caches, and generated output
+# Build artifacts and compiled Go / WASM outputs
+bin/
+gwc_assets/dist/*
+!gwc_assets/dist/.gitkeep
+
+# Local user settings, personal memory, caches, and logs
 settings.json
 settings.json.tmp
+memory.json
+memory.json.tmp
 logs/
 assets/**/.cache/
 *.log
+*.tmp
+*.bak
+*.orig
 
-# Model weights are referenced from the user's model folder
+# Secrets, environment files, certificates, and desktop shortcuts
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.lnk
+
+# Model weights are kept outside git
 *.gguf
 *.safetensors
 *.pt
 *.pth
+*.onnx
 
 # Editor and operating system files
 .vscode/
 .idea/
+.DS_Store
 Thumbs.db
 Desktop.ini

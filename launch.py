@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+BIND_HOST = "0.0.0.0"
 HOST = "127.0.0.1"
 PORT = 8297
 URL = f"http://{HOST}:{PORT}"
@@ -44,18 +45,41 @@ def port_in_use():
         return connection.connect_ex((HOST, PORT)) == 0
 
 
-def start_server(timeout=30):
+def _server_python():
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        sibling = exe.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return sys.executable
+
+
+def _notify_error(message):
+    print(f"Inkling Studio could not start: {message}", file=sys.stderr)
+    if sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, str(message), "Inkling Studio", 0x10)
+        except Exception:
+            pass
+
+
+def start_server(timeout=30, bind_host=BIND_HOST):
     if running():
         return False
     if port_in_use():
         raise RuntimeError(f"Port {PORT} is already in use, but the service is not Inkling Studio. Stop the other service or try again when it is ready.")
 
     LOG_FILE.parent.mkdir(exist_ok=True)
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
     with LOG_FILE.open("a", encoding="utf-8") as log:
         process = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "inkling_server.app:app", "--host", HOST, "--port", str(PORT)],
-            cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            [_server_python(), "-m", "uvicorn", "inkling_server.app:app", "--host", bind_host, "--port", str(PORT)],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=creationflags,
         )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -68,15 +92,16 @@ def start_server(timeout=30):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Start Inkling Studio on the local computer.")
+    parser = argparse.ArgumentParser(description="Start Inkling Studio on the local computer and LAN.")
     parser.add_argument("--no-browser", action="store_true", help="Start the server without opening a browser.")
+    parser.add_argument("--host", default=BIND_HOST, help="Bind address (default 0.0.0.0 for LAN access; use 127.0.0.1 for localhost-only).")
     args = parser.parse_args(argv)
     try:
-        started = start_server()
+        started = start_server(bind_host=args.host)
     except (OSError, RuntimeError) as error:
-        print(f"Inkling Studio could not start: {error}", file=sys.stderr)
+        _notify_error(error)
         return 1
-    print(f"{'Started' if started else 'Using existing'} Inkling Studio server at {URL}.")
+    print(f"{'Started' if started else 'Using existing'} Inkling Studio server at {URL} (bound to {args.host}:{PORT}).")
     if not args.no_browser:
         try:
             opened = webbrowser.open(URL)

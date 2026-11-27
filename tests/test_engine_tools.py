@@ -43,6 +43,7 @@ class EngineToolTest(unittest.TestCase):
         options = {"reasoning_effort": "none", "max_tokens": len(tokens), "temperature": 0,
                    "top_p": 1, "tools": self.tools}
         emitted = []
+        emitted_reasoning = []
         tensor_to = torch.Tensor.to
         make_tensor = torch.tensor
 
@@ -57,23 +58,26 @@ class EngineToolTest(unittest.TestCase):
             return make_tensor(*args, **kwargs)
 
         with patch.object(torch.Tensor, "to", cpu_to), patch.object(torch, "tensor", cpu_tensor):
-            result = engine.generate(messages, options, emitted.append, threading.Event())
-        return result, "".join(emitted)
+            result = engine.generate(messages, options, emitted.append, threading.Event(), emit_reasoning=emitted_reasoning.append)
+        return result, "".join(emitted), "".join(emitted_reasoning)
 
     def test_tool_call_is_parsed_and_not_emitted_as_text(self):
         response = '<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"Paris"}}<|end_message|><|content_model_end_sampling|>'
-        result, text = self.run_response(response, [{"role": "user", "content": "Weather?"}])
+        result, text, reasoning = self.run_response(response, [{"role": "user", "content": "Weather?"}])
         self.assertEqual(text, "")
+        self.assertEqual(reasoning, "")
         self.assertEqual(result["finish_reason"], "tool_calls")
         self.assertEqual(result["tool_calls"][0]["function"]["name"], "weather")
         self.assertIn("Paris", result["tool_calls"][0]["function"]["arguments"])
 
     def test_text_after_tool_result(self):
         history = [{"role": "user", "content": "Weather?"},
-                   {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": '{"city":"Paris"}'}}]},
+                   {"role": "assistant", "content": None, "reasoning_content": "Check Paris weather.", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": '{"city":"Paris"}'}}]},
                    {"role": "tool", "tool_call_id": "call_1", "content": "20 C"}]
-        result, text = self.run_response('<|message_model|><|content_text|>It is 20 C.<|end_message|><|content_model_end_sampling|>', history)
+        result, text, reasoning = self.run_response('<|message_model|><|content_thinking|>Summarize clearly.<|end_message|><|message_model|><|content_text|>It is 20 C.<|end_message|><|content_model_end_sampling|>', history)
         self.assertEqual(text, "It is 20 C.")
+        self.assertEqual(reasoning, "Summarize clearly.")
+        self.assertEqual(result["reasoning_content"], "Summarize clearly.")
         self.assertEqual(result["finish_reason"], "stop")
 
 

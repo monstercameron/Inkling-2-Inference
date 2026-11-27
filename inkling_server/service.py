@@ -1,5 +1,8 @@
 import asyncio
+import inspect
 import json
+import os
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +33,7 @@ class ModelService:
         self.error = None
         self._lock = asyncio.Lock()
         self._execution_lock = threading.Lock()
+        self._settings_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
         self._load_cancel: threading.Event | None = None
         self._unload_requests = 0
@@ -68,17 +72,35 @@ class ModelService:
             "load_progress": self._load_progress.copy() if self._load_progress else None,
         }
 
+    def _write_settings_unlocked(self, payload: str):
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=self.settings_path.stem + ".", suffix=".tmp",
+                                        dir=self.settings_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_path, self.settings_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def _store_settings(self, settings: Settings):
-        temporary = self.settings_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(settings.model_dump(), indent=2), encoding="utf-8")
-        temporary.replace(self.settings_path)
-        self.settings = settings
+        payload = json.dumps(settings.model_dump(), indent=2)
+        with self._settings_lock:
+            self._write_settings_unlocked(payload)
+            self.settings = settings
 
     async def update_settings(self, settings: Settings) -> dict:
         # Generation options are captured per request and can change while a request runs.
-        if settings.load == self.settings.load:
-            self._store_settings(settings)
-            return self.status()
+        with self._settings_lock:
+            if settings.load == self.settings.load:
+                merged = Settings(load=self.settings.load.model_copy(deep=True),
+                                  generation=settings.generation.model_copy(deep=True),
+                                  mcp_servers=[s.model_copy(deep=True) for s in settings.mcp_servers])
+                self._write_settings_unlocked(json.dumps(merged.model_dump(), indent=2))
+                self.settings = merged
+                return self.status()
         async with self._lock:
             if self.engine:
                 old_settings = self.engine.settings.model_copy(deep=True)
@@ -185,7 +207,19 @@ class ModelService:
 
             def run():
                 try:
-                    result = self._run_exclusive(engine.generate, messages, options, lambda token: push("token", token), cancel)
+                    params = inspect.signature(engine.generate).parameters
+                    if "emit_reasoning" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        result = self._run_exclusive(
+                            lambda: engine.generate(
+                                messages,
+                                options,
+                                lambda token: push("token", token),
+                                cancel,
+                                emit_reasoning=lambda token: push("reasoning", token),
+                            )
+                        )
+                    else:
+                        result = self._run_exclusive(engine.generate, messages, options, lambda token: push("token", token), cancel)
                     push("done", result)
                 except Exception as exc:
                     push("error", str(exc))

@@ -1,0 +1,151 @@
+// Build tool for Inkling Studio's GoWebComponents v8 Web & Windows Desktop project.
+//
+// Usage:
+//   go run ./tools/build               # builds WASM + web server + Windows desktop/tray exe
+//   go run ./tools/build -target web   # builds WASM + bin/inkling-web.exe
+//   go run ./tools/build -target desktop # builds WASM + bin/InklingStudio.exe
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+func cleanEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func runGo(dir string, extraEnv []string, args ...string) error {
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(cleanEnv(os.Environ()), extraEnv...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go %v: %w", args, err)
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, raw, 0o644)
+}
+
+func findWasmExecJS() (string, error) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		return "", err
+	}
+	goroot := strings.TrimSpace(string(out))
+	for _, rel := range []string{
+		filepath.Join("lib", "wasm", "wasm_exec.js"),
+		filepath.Join("misc", "wasm", "wasm_exec.js"),
+	} {
+		cand := filepath.Join(goroot, rel)
+		if _, err := os.Stat(cand); err == nil {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("wasm_exec.js not found under GOROOT=%s", goroot)
+}
+
+func main() {
+	target := flag.String("target", "all", "build target: all, web, or desktop")
+	flag.Parse()
+
+	root, err := os.Getwd()
+	if err != nil {
+		panic(err)
+	}
+	distDir := filepath.Join(root, "gwc_assets", "dist")
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		panic(err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		panic(err)
+	}
+
+	// 1. Copy static GWC frontend files & matching wasm_exec.js + icons into gwc_assets/dist
+	for _, name := range []string{"index.html", "app.css"} {
+		if err := copyFile(filepath.Join(root, "gwc_assets", "src", name), filepath.Join(distDir, name)); err != nil {
+			panic(err)
+		}
+	}
+	wasmExec, err := findWasmExecJS()
+	if err != nil {
+		panic(err)
+	}
+	if err := copyFile(wasmExec, filepath.Join(distDir, "wasm_exec.js")); err != nil {
+		panic(err)
+	}
+	if err := copyFile(filepath.Join(root, "assets", "agent-icon.png"), filepath.Join(distDir, "agent-icon.png")); err != nil {
+		panic(err)
+	}
+	if err := copyFile(filepath.Join(root, "assets", "inkling-studio.ico"), filepath.Join(distDir, "inkling-studio.ico")); err != nil {
+		panic(err)
+	}
+
+	// 2. Compile GoWebComponents v8 frontend to WebAssembly (js/wasm)
+	fmt.Println("[1/3] Building GoWebComponents v8 frontend -> gwc_assets/dist/app.wasm")
+	if err := runGo(root, []string{"GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0"},
+		"build", "-trimpath", "-o", filepath.Join(distDir, "app.wasm"), "./frontend"); err != nil {
+		panic(err)
+	}
+
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	nativeEnv := []string{
+		"GOOS=" + runtime.GOOS,
+		"GOARCH=" + runtime.GOARCH,
+		"CGO_ENABLED=0",
+	}
+
+	// 3. Build standalone GWC Web server
+	if *target == "all" || *target == "web" {
+		webOut := filepath.Join(binDir, "inkling-web"+ext)
+		fmt.Printf("[2/3] Building GWC Web server -> %s\n", webOut)
+		if err := runGo(root, nativeEnv, "build", "-trimpath", "-o", webOut, "./cmd/web"); err != nil {
+			panic(err)
+		}
+	}
+
+	// 4. Build native Windows Desktop + Notification Area System Tray process
+	if *target == "all" || *target == "desktop" {
+		deskOut := filepath.Join(binDir, "InklingStudio"+ext)
+		fmt.Printf("[3/3] Building native Windows Desktop + System Tray app -> %s\n", deskOut)
+		args := []string{"build", "-trimpath"}
+		if runtime.GOOS == "windows" {
+			args = append(args, "-ldflags", "-H=windowsgui")
+		}
+		args = append(args, "-o", deskOut, "./cmd/desktop")
+		if err := runGo(root, nativeEnv, args...); err != nil {
+			panic(err)
+		}
+	}
+
+	fmt.Println("Build complete.")
+}

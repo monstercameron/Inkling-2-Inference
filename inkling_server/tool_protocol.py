@@ -17,17 +17,24 @@ def normalize_message(message):
                 result[key] = message[key]
         if not result.get("name") and not result.get("tool_call_id"):
             raise ValueError("A tool result needs a name or tool_call_id.")
+    if role == "assistant" and isinstance(message.get("reasoning_content"), str) and message["reasoning_content"]:
+        result["reasoning_content"] = message["reasoning_content"]
     if role == "assistant" and message.get("tool_calls"):
         calls = []
         for call in message["tool_calls"]:
             function = call.get("function", {})
             name = function.get("name")
             args = function.get("arguments", {})
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError as exc:
-                    raise ValueError("Tool call arguments must be valid JSON.") from exc
+            if args is None:
+                args = {}
+            elif isinstance(args, str):
+                if not args.strip():
+                    args = {}
+                else:
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError("Tool call arguments must be valid JSON.") from exc
             if not isinstance(name, str) or not name or not isinstance(args, dict):
                 raise ValueError("A tool call needs a function name and object arguments.")
             calls.append({"id": call.get("id"), "type": "function",

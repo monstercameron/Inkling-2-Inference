@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Inkling Studio · GoWebComponents</title>
+  <link rel="icon" type="image/png" href="/agent-icon.png">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="boot-banner" class="boot-banner" role="status">
+    <span class="boot-spinner" aria-hidden="true"></span>
+    <span id="boot-text">Starting GoWebComponents v8 runtime…</span>
+  </div>
+  <div id="app"></div>
+  <script src="/wasm_exec.js"></script>
+  <script>
+    (async () => {
+      try {
+        const go = new Go();
+        const res = await fetch("/app.wasm");
+        const clone = res.clone();
+        let inst;
+        try { inst = await WebAssembly.instantiateStreaming(res, go.importObject); }
+        catch { inst = await WebAssembly.instantiate(await clone.arrayBuffer(), go.importObject); }
+        go.run(inst.instance);
+      } catch (e) {
+        const t = document.getElementById("boot-text");
+        if (t) t.textContent = "GWC startup failed: " + (e && e.message ? e.message : e);
+      }
+    })();
+  </script>
+</body>
+</html>

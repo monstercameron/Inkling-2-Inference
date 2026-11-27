@@ -1,39 +1,109 @@
 import gc
 import base64
 import io
+import ipaddress
 import json
+import socket
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import torch
 from PIL import Image
 from transformers import AutoProcessor
 
-from .experts import install_decode_dispatch
+from .attention import install_fused_attention
+from .cuda_graph import StaticDecodeRunner
+from .experts import install_quantized_experts
 from .errors import ModelLoadCancelled
 from .convolution import install_short_convolutions
 from .clipping import install_clipping
 from .norms import install_fused_norms
 from .message_gate import install_message_gates
 from .residual import install_attention_residuals
-from .vision import load_vision_model
-from .weights import load_text_model
+from .weights import load_checkpoint, resolve_checkpoint_files
 from .tool_protocol import normalize_message, openai_tool_calls
 from .compaction import compaction_plan, message_hashes
 from .structured import build_tokenizer_data, make_enforcer, validate_output
 
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets" / "inkling-2-mini"
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_REDIRECTS = 5
+
+
+def _is_disallowed_remote_ip(raw_ip: str) -> bool:
+    address = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    )
+
+
+def _validate_remote_image_url(url: str) -> None:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("Image URLs must be HTTP(S) or base64 data URLs.")
+    host = parts.hostname.strip("[]").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("Remote image URLs cannot target local or private network addresses.")
+    try:
+        if _is_disallowed_remote_ip(host):
+            raise ValueError("Remote image URLs cannot target local or private network addresses.")
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve image host: {host}") from exc
+    if not infos:
+        raise ValueError(f"Could not resolve image host: {host}")
+    for info in infos:
+        if _is_disallowed_remote_ip(info[4][0]):
+            raise ValueError("Remote image URLs cannot target local or private network addresses.")
+
+
+def _download_image_bytes(url: str, *, max_bytes: int = MAX_IMAGE_BYTES) -> bytes:
+    current = url
+    with httpx.Client(timeout=30, follow_redirects=False) as client:
+        for _ in range(MAX_IMAGE_REDIRECTS + 1):
+            _validate_remote_image_url(current)
+            with client.stream("GET", current) as response:
+                if response.is_redirect and "location" in response.headers:
+                    current = urljoin(current, response.headers["location"])
+                    continue
+                response.raise_for_status()
+                declared = response.headers.get("content-length")
+                if declared is not None:
+                    try:
+                        if int(declared) > max_bytes:
+                            raise ValueError(f"Image exceeds the {max_bytes // (1024 * 1024)} MiB size limit.")
+                    except ValueError as exc:
+                        if "size limit" in str(exc):
+                            raise
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        raise ValueError(f"Image exceeds the {max_bytes // (1024 * 1024)} MiB size limit.")
+                return bytes(data)
+    raise ValueError("Image URL exceeded the maximum number of redirects.")
 
 
 class InklingEngine:
-    def __init__(self, settings, *, compact_experts=False):
+    def __init__(self, settings):
         self.settings = settings
-        # Internal test hook. The server deliberately keeps expanded weights
-        # until compact loading is validated against the full checkpoint.
-        self._compact_experts = compact_experts
         self.model = None
         self.tokenizer = None
         self.processor = None
@@ -42,6 +112,9 @@ class InklingEngine:
         self._compaction_cache = []
         self.on_load_progress = None
         self._json_tokenizer_data = None
+        self._active_image_cache = None
+        self._compaction_depth = 0
+        self._decode_runner = None
 
     def _configure_memory(self, fraction):
         result = subprocess.run(
@@ -76,40 +149,50 @@ class InklingEngine:
         report("Preparing runtime")
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available to PyTorch.")
-        if not Path(self.settings.model_path).is_file():
-            raise FileNotFoundError(f"Model file not found: {self.settings.model_path}")
-        if not Path(self.settings.projector_path).is_file():
-            raise FileNotFoundError(f"Image projector not found: {self.settings.projector_path}")
-        model_bytes = Path(self.settings.model_path).stat().st_size
-        vision_bytes = Path(self.settings.projector_path).stat().st_size
-        total_bytes = model_bytes + vision_bytes
-        text_share = model_bytes / total_bytes if total_bytes else 0.5
+        resolve_checkpoint_files(self.settings.model_path)
         self._configure_memory(self.settings.gpu_memory_fraction)
-        self.processor = AutoProcessor.from_pretrained(ASSETS, local_files_only=True)
+        processor_source = Path(self.settings.model_path)
+        if not (processor_source.is_dir() and (processor_source / "processor_config.json").is_file()):
+            processor_source = ASSETS
+        self.processor = AutoProcessor.from_pretrained(processor_source, local_files_only=True)
         self.tokenizer = self.processor.tokenizer
         try:
             if cancel is not None and cancel.is_set():
                 raise ModelLoadCancelled("Model loading was cancelled.")
-            report("Loading text weights", 0)
-            self.model = load_text_model(self.settings.model_path, cancel=cancel,
-                                         progress=lambda done, total: report("Loading text weights", text_share * done / max(total, 1)),
-                                         compact_experts=self._compact_experts)
-            report("Preparing model kernels", text_share)
-            install_decode_dispatch(self.model)
+            report("Loading quantized checkpoint", 0)
+            self.model, self.vision = load_checkpoint(
+                self.settings.model_path, ASSETS, cancel=cancel,
+                progress=lambda done, total: report("Loading quantized checkpoint", done / max(total, 1)),
+            )
+            report("Preparing model kernels", 0.99)
+            install_quantized_experts(self.model)
+            install_fused_attention(self.model)
             install_fused_norms(self.model)
             install_short_convolutions(self.model)
             install_attention_residuals(self.model)
             install_message_gates(self.model)
             install_clipping(self.model)
-            report("Loading image projector", text_share)
-            self.vision = load_vision_model(self.settings.projector_path, ASSETS, cancel=cancel,
-                                            progress=lambda done, total: report("Loading image projector", text_share + (1 - text_share) * done / max(total, 1)))
+            self._decode_runner = StaticDecodeRunner(self.model) if hasattr(self.model, "config") else None
+            if self._decode_runner is not None:
+                if cancel is not None and cancel.is_set():
+                    raise ModelLoadCancelled("Model loading was cancelled.")
+                report("Capturing CUDA graph", 0.99)
+                with torch.inference_mode():
+                    self._decode_runner.warmup(self.settings.context_length)
+                    # Pre-compile Triton prefill kernels (short BM=16 & long BM=32 + FlashAttention prefill).
+                    for warm_len in (16, 65):
+                        warm_ids = torch.zeros((1, warm_len), dtype=torch.long, device="cuda")
+                        self.model(input_ids=warm_ids, use_cache=False, logits_to_keep=1)
+                    torch.cuda.synchronize()
             report("Finishing model setup", 1)
         except Exception:
             self.unload()
             raise
 
     def unload(self):
+        if self._decode_runner is not None:
+            self._decode_runner.clear()
+            self._decode_runner = None
         self.model = None
         self.vision = None
         self.processor = None
@@ -120,6 +203,28 @@ class InklingEngine:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def _load_image(self, url: str) -> Image.Image:
+        if self._active_image_cache is not None and url in self._active_image_cache:
+            return self._active_image_cache[url]
+        if url.startswith("data:"):
+            header, separator, payload = url.partition(",")
+            if not separator or ";base64" not in header:
+                raise ValueError("Images must use base64 data URLs.")
+            if len(payload) > (MAX_IMAGE_BYTES * 4 // 3) + 16:
+                raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB size limit.")
+            data = base64.b64decode(payload, validate=True)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB size limit.")
+        elif url.startswith(("http://", "https://")):
+            data = _download_image_bytes(url)
+        else:
+            raise ValueError("Image URLs must be HTTP(S) or base64 data URLs.")
+        image = Image.open(io.BytesIO(data))
+        image.load()
+        if self._active_image_cache is not None:
+            self._active_image_cache[url] = image
+        return image
+
     def _encode_messages(self, messages, options):
         normalized = []
         for message in messages:
@@ -128,34 +233,20 @@ class InklingEngine:
             if isinstance(content, list):
                 parts = []
                 for item in content:
-                    if item.get("type") == "text":
+                    if item.get("type") in ("text", "input_text"):
                         parts.append({"type": "text", "text": item.get("text", "")})
                     elif item.get("type") == "image_url":
                         url = item.get("image_url")
                         url = url.get("url") if isinstance(url, dict) else url
                         if not isinstance(url, str):
                             raise ValueError("Image URL is missing.")
-                        if url.startswith("data:"):
-                            header, separator, payload = url.partition(",")
-                            if not separator or ";base64" not in header:
-                                raise ValueError("Images must use base64 data URLs.")
-                            data = base64.b64decode(payload, validate=True)
-                        elif url.startswith(("http://", "https://")):
-                            with httpx.stream("GET", url, timeout=30, follow_redirects=True) as response:
-                                response.raise_for_status()
-                                data = bytearray()
-                                for chunk in response.iter_bytes():
-                                    data.extend(chunk)
-                        else:
-                            raise ValueError("Image URLs must be HTTP(S) or base64 data URLs.")
-                        image = Image.open(io.BytesIO(data))
-                        image.load()
-                        parts.append({"type": "image", "image": image})
+                        parts.append({"type": "image", "image": self._load_image(url)})
                     else:
                         raise ValueError("Only text and image_url message parts are supported.")
                 content = parts
-            elif content is None and normalized_message.get("tool_calls"):
-                pass
+            elif content is None:
+                if not (normalized_message.get("tool_calls") or normalized_message.get("reasoning_content")):
+                    content = ""
             elif not isinstance(content, str):
                 raise ValueError("Message content must be text or an array of content parts.")
             normalized_message["content"] = content
@@ -210,7 +301,11 @@ class InklingEngine:
             summary_messages.extend(chunk)
             summary_messages.append({"role": "user", "content": "Write the continuation summary now."})
             fragments = []
-            outcome = self.generate(summary_messages, summary_options, fragments.append, cancel)
+            self._compaction_depth += 1
+            try:
+                outcome = self.generate(summary_messages, summary_options, fragments.append, cancel)
+            finally:
+                self._compaction_depth -= 1
             if cancel.is_set():
                 return None, False
             summary = "".join(fragments).strip()
@@ -221,7 +316,17 @@ class InklingEngine:
         return summary, False
 
     @torch.inference_mode()
-    def generate(self, messages, options, emit, cancel):
+    def generate(self, messages, options, emit, cancel, emit_reasoning=None):
+        owns_image_cache = self._active_image_cache is None
+        if owns_image_cache:
+            self._active_image_cache = {}
+        try:
+            return self._generate_impl(messages, options, emit, cancel, emit_reasoning=emit_reasoning)
+        finally:
+            if owns_image_cache:
+                self._active_image_cache = None
+
+    def _generate_impl(self, messages, options, emit, cancel, emit_reasoning=None):
         started = time.perf_counter()
         tools = options.get("tools") or None
         response_format = options.get("response_format") or {"type": "text"}
@@ -266,24 +371,45 @@ class InklingEngine:
             if int(mask.sum().item()) != features.numel():
                 raise ValueError("Image token count does not match vision features.")
             image_embeds = image_embeds.masked_scatter(mask, features.to(image_embeds.dtype))
-        # Chunk prefill so long prompts don't allocate a full prompt-by-prompt attention matrix.
+        # Adaptive prefill chunk size: 1024 maximizes MoE Tensor-Core batching with O(1)-memory FlashAttention prefill.
+        prefill_chunk = 1024 if prompt_count <= 32768 else 512
+        prefill_started = time.perf_counter()
         output = None
-        for start in range(0, prompt_count, 256):
+        for start in range(0, prompt_count, prefill_chunk):
             if cancel.is_set():
                 return {"finish_reason": "stop", "usage": {"prompt_tokens": prompt_count,
                         "completion_tokens": 0, "total_tokens": prompt_count}}
-            end = min(start + 256, prompt_count)
+            end = min(start + prefill_chunk, prompt_count)
             if image_embeds is not None:
                 output = self.model(inputs_embeds=image_embeds[:, start:end], cache=cache, use_cache=True, logits_to_keep=1)
             else:
                 output = self.model(input_ids=tokens[:, start:end], cache=cache, use_cache=True, logits_to_keep=1)
             cache = output.past_key_values
+        prefill_seconds = time.perf_counter() - prefill_started
         del image_embeds
+        use_graph = self._decode_runner is not None and cache is not None and tokens.is_cuda
+        if use_graph:
+            self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
+            cache = None
         generated = []
+        thinking_generated = []
         enforcer = None
         response_tokens = []
         emitted_length = 0
+        emitted_thinking_length = 0
         stops = options.get("stop", [])
+        def flush_thinking(final=False):
+            nonlocal emitted_thinking_length
+            if not thinking_generated:
+                return
+            decoded = self.tokenizer.decode(thinking_generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+            end = len(decoded) if final else decoded.rfind(" ") + 1
+            while end > emitted_thinking_length and decoded[end - 1] == "\ufffd":
+                end -= 1
+            if end > emitted_thinking_length:
+                if emit_reasoning is not None:
+                    emit_reasoning(decoded[emitted_thinking_length:end])
+                emitted_thinking_length = end
         def flush_text(final=False):
             nonlocal emitted_length
             decoded = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
@@ -314,6 +440,7 @@ class InklingEngine:
         rng = None
         if options.get("seed") is not None:
             rng = torch.Generator(device="cuda").manual_seed(options["seed"])
+        decode_masks = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
         for _ in range(limit):
             if cancel.is_set():
                 finish_reason = "stop"
@@ -354,6 +481,7 @@ class InklingEngine:
                 first_token_time = time.perf_counter() - started
             current = torch.tensor([[token]], device="cuda", dtype=torch.long)
             if token == eos:
+                flush_thinking(final=True)
                 flush_text(final=True)
                 finish_reason = "stop"
                 break
@@ -362,20 +490,30 @@ class InklingEngine:
             elif token == text_marker:
                 channel = "text"
             elif token == end_message:
-                if channel == "text":
+                if channel == "thinking":
+                    flush_thinking(final=True)
+                elif channel == "text":
                     flush_text(final=True)
                     if json_schema is not None:
                         finish_reason = "stop"
                         break
                 channel = None
+            elif token not in all_special and channel == "thinking":
+                thinking_generated.append(token)
+                flush_thinking()
             elif token not in all_special and channel == "text":
                 generated.append(token)
                 if flush_text():
                     finish_reason = "stop"
                     break
             if output_count < limit and not cancel.is_set():
-                output = self.model(input_ids=current, cache=cache, use_cache=True, logits_to_keep=1)
-                cache = output.past_key_values
+                if use_graph:
+                    next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
+                    output = type("_Out", (), {"logits": next_logits})()
+                else:
+                    output = self.model(input_ids=current, attention_mask=decode_masks, cache=cache, use_cache=True, logits_to_keep=1)
+                    cache = output.past_key_values
+        flush_thinking(final=True)
         flush_text(final=True)
         calls = []
         if tools and finish_reason == "stop" and not cancel.is_set():
@@ -393,10 +531,27 @@ class InklingEngine:
         elapsed = time.perf_counter() - started
         decode_seconds = elapsed - first_token_time if first_token_time is not None else 0
         decode_tokens = max(output_count - 1, 0)
-        self.last_metrics = {"time_to_first_token_seconds": round(first_token_time, 3) if first_token_time is not None else None,
-                             "elapsed_seconds": round(elapsed, 3),
-                             "tokens_per_second": round(decode_tokens / decode_seconds, 2) if decode_tokens and decode_seconds > 0 else None,
-                             "overall_tokens_per_second": round(output_count / elapsed, 2) if elapsed else None,
-                             "prompt_tokens": prompt_count, "completion_tokens": output_count, "context_compaction": compacted}
-        return {"finish_reason": finish_reason, "tool_calls": calls, "usage": {"prompt_tokens": prompt_count,
-                "completion_tokens": output_count, "total_tokens": prompt_count + output_count}}
+        metrics = {
+            "prompt_tokens": prompt_count,
+            "prefill_seconds": round(prefill_seconds, 3),
+            "prompt_tokens_per_second": round(prompt_count / prefill_seconds, 2) if prefill_seconds > 0 else None,
+            "time_to_first_token_seconds": round(first_token_time, 3) if first_token_time is not None else None,
+            "elapsed_seconds": round(elapsed, 3),
+            "completion_tokens": output_count,
+            "tokens_per_second": round(decode_tokens / decode_seconds, 2) if decode_tokens and decode_seconds > 0 else None,
+            "overall_tokens_per_second": round(output_count / elapsed, 2) if elapsed else None,
+            "context_compaction": compacted,
+        }
+        if self._compaction_depth == 0:
+            self.last_metrics = metrics
+        reasoning_text = (
+            self.tokenizer.decode(thinking_generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+            if thinking_generated else ""
+        )
+        return {
+            "finish_reason": finish_reason,
+            "tool_calls": calls,
+            "reasoning_content": reasoning_text or None,
+            "metrics": metrics,
+            "usage": {"prompt_tokens": prompt_count, "completion_tokens": output_count, "total_tokens": prompt_count + output_count},
+        }
