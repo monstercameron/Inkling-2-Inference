@@ -7,9 +7,12 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from inkling_server.diagnostics import run_cli
 
 
 def hostname(value):
@@ -56,4 +59,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli("remote_setup", main)

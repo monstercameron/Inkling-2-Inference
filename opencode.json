@@ -1,6 +1,13 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "inkling/inkling-2-mini",
+  "mcp": {
+    "inkling-maintenance": {
+      "type": "local",
+      "command": ["python", "-m", "inkling_server.maintenance", "stdio"],
+      "enabled": true
+    }
+  },
   "small_model": "inkling/inkling-2-mini",
   "provider": {
     "inkling": {

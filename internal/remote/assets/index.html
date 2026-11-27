@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0a1020">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="inkling-version" content="{{.Version}}">
+  <title>Inkling</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/icon-192.png">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/mobile.css">
+</head>
+<body>
+  <div id="boot-banner" class="m-boot" role="progressbar" aria-label="Inkling" aria-busy="true">
+    <img src="/icon-192.png" alt="" width="84" height="84">
+    <div class="m-boot-bar" aria-hidden="true"></div>
+    <p id="boot-text" hidden></p>
+  </div>
+  <div id="app"></div>
+  <div id="overlay-root"></div>
+  <script src="/wasm_exec.js"></script>
+  <script nonce="{{.Nonce}}">
+    (async () => {
+      try {
+        const go = new Go();
+        const res = await fetch("/mobile.wasm");
+        if (!res.ok) throw new Error("The app failed to download (" + res.status + ").");
+        const clone = res.clone();
+        let inst;
+        try { inst = await WebAssembly.instantiateStreaming(res, go.importObject); }
+        catch { inst = await WebAssembly.instantiate(await clone.arrayBuffer(), go.importObject); }
+        go.run(inst.instance);
+      } catch (e) {
+        const t = document.getElementById("boot-text");
+        t.hidden = false;
+        t.textContent = String(e && e.message ? e.message : e) + " Pull down or reopen to retry.";
+      }
+    })();
+  </script>
+</body>
+</html>

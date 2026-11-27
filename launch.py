@@ -9,6 +9,8 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+
+from inkling_server.diagnostics import record
 from pathlib import Path
 
 
@@ -77,7 +79,7 @@ def start_server(timeout=30, bind_host=BIND_HOST):
     )
     with LOG_FILE.open("a", encoding="utf-8") as log:
         process = subprocess.Popen(
-            [_server_python(), "-m", "uvicorn", "inkling_server.app:app", "--host", bind_host, "--port", str(PORT)],
+            [_server_python(), "-m", "inkling_server.managed", "--host", bind_host, "--port", str(PORT)],
             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=creationflags,
         )
@@ -99,9 +101,11 @@ def main(argv=None):
     try:
         started = start_server(bind_host=args.host)
     except (OSError, RuntimeError) as error:
+        record("ERROR", "launcher", "startup.failed", "Studio could not start. Check the backend port and server startup events.", error=error)
         _notify_error(error)
         return 1
     print(f"{'Started' if started else 'Using existing'} Inkling Studio server at {URL} (bound to {args.host}:{PORT}).")
+    record("INFO", "launcher", "server.started" if started else "server.reused", "Studio responded to its identity and model checks.")
     if not args.no_browser:
         try:
             opened = webbrowser.open(URL)

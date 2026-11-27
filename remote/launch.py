@@ -1,9 +1,7 @@
 """Start the private chat host in the background on Windows."""
 
 import argparse
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
@@ -14,6 +12,8 @@ import winreg
 
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from inkling_server.diagnostics import run_cli
 EXE = ROOT / "bin" / "inkling-remote.exe"
 SETUP = "http://127.0.0.1:8299/"
 STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -38,16 +38,8 @@ def start(connect):
         if mode != wanted:
             raise RuntimeError(f"Already running in {mode} mode. Stop inkling-remote.exe before switching modes.")
         return
-    dist = ROOT / "gwc_assets" / "dist"
-    dist.mkdir(parents=True, exist_ok=True)
-    go_root = subprocess.check_output(["go", "env", "GOROOT"], text=True).strip()
-    shutil.copyfile(Path(go_root) / "lib" / "wasm" / "wasm_exec.js", dist / "wasm_exec.js")
-    subprocess.run(["go", "build", "-trimpath", "-o", str(dist / "phone.wasm"),
-                    "frontend/phone_main.go", "frontend/dom.go", "frontend/voice.go"],
-                   env={**os.environ, "GOOS": "js", "GOARCH": "wasm"}, cwd=ROOT, check=True)
-    EXE.parent.mkdir(exist_ok=True)
-    subprocess.run(["go", "build", "-trimpath", "-o", str(EXE), "./remote"],
-                   cwd=ROOT, check=True)
+    # Builds the phone app (gwc_assets/dist/mobile.wasm + styles) and bin/inkling-remote.exe.
+    subprocess.run(["go", "run", "./tools/build", "-target", "remote"], cwd=ROOT, check=True)
     log = ROOT / "logs" / "remote.log"
     log.parent.mkdir(exist_ok=True)
     with log.open("ab") as output:
@@ -99,4 +91,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli("remote_launcher", main)

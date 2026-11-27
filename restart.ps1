@@ -4,6 +4,20 @@ $ErrorActionPreference = 'Stop'
 $projectDir = $PSScriptRoot
 $url = 'http://127.0.0.1:8297'
 try {
+    $python = Join-Path $projectDir '.venv\Scripts\python.exe'
+    Push-Location -LiteralPath $projectDir
+    try {
+        $manager = & $python -m inkling_server.maintenance status | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the maintenance database.' }
+        if ($manager.managed) {
+            & $python -m inkling_server.maintenance recover --wait
+            if ($LASTEXITCODE -ne 0) { throw 'Backend recovery failed. Inspect the recovery ID and diagnostics.' }
+            if (-not $NoBrowser) { Start-Process $url }
+            return
+        }
+    } finally {
+        Pop-Location
+    }
     # On some Windows ARM installations the listener's State is missing from
     # Get-NetTCPConnection, but its owning PID and zero remote port are present.
     $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 8297 -ErrorAction SilentlyContinue |

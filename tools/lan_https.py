@@ -20,6 +20,9 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from inkling_server.diagnostics import RequestDiagnostics, record, run_cli
+
 STORE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Inkling Studio" / "LAN TLS"
 CA = STORE / "ca.pem"
 CA_KEY = STORE / "ca.key"
@@ -168,7 +171,8 @@ async def serve_mobile(interface, tls):
     import httpx
     import uvicorn
     from starlette.applications import Starlette
-    from starlette.responses import Response
+    from starlette.background import BackgroundTask
+    from starlette.responses import Response, StreamingResponse
     from starlette.routing import Route, WebSocketRoute
     from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidHandshake
@@ -177,37 +181,45 @@ async def serve_mobile(interface, tls):
     domain = json.loads(settings.read_text(encoding="utf-8"))["Domain"]
     lan_host = f"{interface.ip}:{MOBILE_PORT}"
     upstream = httpx.URL("http://127.0.0.1:8300")
+    # One pooled client. Replies stream (no read timeout) so chat tokens reach
+    # the phone as they are generated; bodies pass through still compressed.
+    client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10, read=None, write=60))
+    request_limit = 32 * 1024 * 1024  # base64 image attachments
+    forward_request = ("x-request-id", "cookie", "content-type", "accept", "accept-encoding", "range",
+                       "if-none-match", "if-modified-since")
+    keep = ("x-request-id", "content-type", "content-encoding", "content-length", "cache-control", "content-security-policy",
+            "location", "set-cookie", "x-content-type-options", "referrer-policy", "x-frame-options",
+            "etag", "last-modified", "vary", "retry-after", "accept-ranges", "content-range")
 
     async def forward(request):
         if (ipaddress.ip_address(request.client.host) not in interface.network
                 or request.headers.get("host") != lan_host):
             return Response(status_code=403)
         origin = request.headers.get("origin")
-        if (request.method == "POST" or origin is not None) and origin != f"https://{lan_host}":
+        if (request.method not in ("GET", "HEAD") or origin is not None) and origin != f"https://{lan_host}":
             return Response(status_code=403)
         headers = {"Host": domain}
         if origin:
             headers["Origin"] = f"https://{domain}"
-        for key in ("cookie", "content-type"):
+        for key in forward_request:
             if key in request.headers:
                 headers[key] = request.headers[key]
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > 65536:
+            if len(body) + len(chunk) > request_limit:
                 return Response(status_code=413)
             body.extend(chunk)
         url = upstream.copy_with(path=request.url.path, query=request.scope["query_string"])
         try:
             # Each phone supplies its own session cookie. The upstream address
-            # is always the local chat service, even before the VPS is deployed.
-            async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
-                res = await client.request(request.method, url, headers=headers, content=bytes(body))
+            # is always the local gateway, even before the VPS is deployed.
+            upstream_req = client.build_request(request.method, url, headers=headers, content=bytes(body))
+            res = await client.send(upstream_req, stream=True)
         except httpx.RequestError:
-            return Response("Inkling Remote is offline on the laptop.", status_code=502)
-        keep = ("content-type", "cache-control", "content-security-policy", "location",
-                "set-cookie", "x-content-type-options", "referrer-policy")
-        return Response(res.content, status_code=res.status_code,
-                        headers={k: res.headers[k] for k in keep if k in res.headers})
+            return Response('{"error":"gateway_offline"}', status_code=502, media_type="application/json")
+        return StreamingResponse(res.aiter_raw(), status_code=res.status_code,
+                                 headers={k: res.headers[k] for k in keep if k in res.headers},
+                                 background=BackgroundTask(res.aclose))
 
     async def voice(socket):
         if (ipaddress.ip_address(socket.client.host) not in interface.network
@@ -251,7 +263,8 @@ async def serve_mobile(interface, tls):
             await socket.close(code=1008)
 
     routes = [WebSocketRoute(path, voice) for path in ("/api/voice/wake", "/api/voice/stt/realtime")]
-    app = Starlette(routes=[*routes, Route("/{path:path}", forward, methods=["GET", "HEAD", "POST"])])
+    app = Starlette(routes=[*routes, Route("/{path:path}", forward, methods=["GET", "HEAD", "POST", "PUT", "DELETE"])])
+    app.add_middleware(RequestDiagnostics, component="lan_https")
     config = uvicorn.Config(app, host=str(interface.ip), port=MOBILE_PORT, proxy_headers=False,
                             ws="websockets-sansio", ws_max_size=4 * 1024 * 1024,
                             access_log=False, ssl_certfile=str(CERT), ssl_keyfile=str(KEY),
@@ -295,8 +308,8 @@ async def serve(interface, mobile=False):
             tasks = [asyncio.create_task(copy_stream(reader, upstream)),
                      asyncio.create_task(copy_stream(remote, writer))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        except OSError:
-            pass
+        except OSError as exc:
+            record("WARNING", "lan_https", "upstream.failed", "TLS relay could not communicate with the backend.", error=exc)
         finally:
             for task in tasks:
                 task.cancel()
@@ -327,4 +340,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli("lan_https", main)

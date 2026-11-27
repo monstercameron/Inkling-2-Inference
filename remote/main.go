@@ -1,5 +1,6 @@
-// Inkling Remote serves chat on loopback. An optional outbound SSH reverse
-// forward connects the chat listener to a TLS reverse proxy on the user's VPS.
+// Inkling Remote serves the standalone phone app and its authenticated API
+// gateway (internal/remote) on loopback. An optional outbound SSH reverse
+// forward connects that listener to a TLS reverse proxy on the user's VPS.
 package main
 
 import (
@@ -10,8 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
-	"io"
-	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,9 +19,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"inkling-studio/internal/backend"
+	"inkling-studio/internal/diagnostics"
+	"inkling-studio/internal/remote"
 )
 
 const setupAddr = "127.0.0.1:8299"
@@ -93,7 +95,7 @@ var setupPage = template.Must(template.New("setup").Parse(`<!doctype html><html 
 </head><body><main><h1>Inkling Remote</h1>
 {{if .Connect}}<p>SSH connection mode is enabled. Once the VPS is configured, open <strong>https://{{.Domain}}</strong> on your phone.</p>
 {{else}}<p>Local preview is running. The planned phone address is <strong>{{.Domain}}</strong>. The SSH tunnel is off.</p>{{end}}
-<p><a href="http://127.0.0.1:8300/">Open chat on this laptop</a></p>
+<p><a href="http://127.0.0.1:8300/">Open the phone app on this laptop</a></p>
 <details><summary>Show phone sign-in code</summary><p><code>{{.Code}}</code></p></details>
 <p>After deployment, open the phone address in Android Chrome and choose Add to Home screen → Install.</p>
 </main></body></html>`))
@@ -109,7 +111,7 @@ func tunnel(ctx context.Context, c config) {
 		if ctx.Err() != nil {
 			return
 		}
-		log.Printf("SSH tunnel closed (%v), reconnecting in 10 seconds", err)
+		diagnostics.Emit("WARNING", "gateway", "tunnel.closed", "SSH tunnel closed. Reconnecting in ten seconds.", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -118,7 +120,7 @@ func tunnel(ctx context.Context, c config) {
 	}
 }
 
-func run(ctx context.Context, connect bool, restore io.Reader) error {
+func run(ctx context.Context, connect bool) error {
 	setupListener, err := net.Listen("tcp4", setupAddr)
 	if err != nil {
 		return err
@@ -160,20 +162,27 @@ func run(ctx context.Context, connect bool, restore io.Reader) error {
 			Connect      bool
 		}{c.Domain, c.Code, connect})
 	})
-	model := laptopModel{backend.NewSupervisor(root, backend.DefaultURL)}
-	chat := newChat(ctx, model.generate)
-	if restore != nil {
-		var saved chatView
-		if err := json.NewDecoder(io.LimitReader(restore, 32<<20)).Decode(&saved); err != nil {
-			return fmt.Errorf("restore phone conversation: %w", err)
-		}
-		if saved.Busy || len(saved.Turns) > maxTurns {
-			return errors.New("cannot restore an active or oversized conversation")
-		}
-		chat.view.Turns, chat.view.Problem, chat.view.Retry = saved.Turns, saved.Problem, saved.Retry
+	supervisor := backend.NewSupervisor(root, backend.DefaultURL)
+	cfg := remote.Config{
+		Auth:       remote.NewAuth(c.Code, c.SessionKey),
+		BackendURL: backend.DefaultURL,
+		AssetDir:   filepath.Join(root, "gwc_assets", "dist"),
+		Wake: func(ctx context.Context) error {
+			_, err := supervisor.EnsureRunning(ctx)
+			return err
+		},
+		Version: version(root),
 	}
-	auth := &phoneAuth{code: c.Code, sessionKey: c.SessionKey}
-	local, public := privateApp(chatAddr, auth, false, chat), privateApp(c.Domain, auth, true, chat)
+	// The same app answers on loopback (laptop preview, LAN proxy upstream)
+	// and on the phone domain (VPS tunnel and LAN proxy, which sends it).
+	local, err := remote.New(cfg, remote.Site{Host: chatAddr})
+	if err != nil {
+		return err
+	}
+	public, err := remote.New(cfg, remote.Site{Host: c.Domain, Secure: true})
+	if err != nil {
+		return err
+	}
 	phone := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == chatAddr {
 			local.ServeHTTP(w, r)
@@ -181,10 +190,10 @@ func run(ctx context.Context, connect bool, restore io.Reader) error {
 		}
 		public.ServeHTTP(w, r)
 	})
-	serve := func(h http.Handler) *http.Server {
-		return &http.Server{Handler: h, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
-	}
-	setupServer, chatServer := serve(setup), serve(phone)
+	// No WriteTimeout: proxied replies stream for minutes; the gateway sets
+	// per-request deadlines where it needs them.
+	setupServer := &http.Server{Handler: diagnostics.Trace("gateway", setup), ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
+	chatServer := &http.Server{Handler: diagnostics.Trace("gateway", phone), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16384}
 	defer setupServer.Close()
 	defer chatServer.Close()
 	result := make(chan error, 2)
@@ -193,7 +202,7 @@ func run(ctx context.Context, connect bool, restore io.Reader) error {
 	if connect {
 		go tunnel(ctx, c)
 	}
-	log.Printf("Inkling Remote setup at http://%s (SSH enabled: %t)", setupAddr, connect)
+	diagnostics.Emit("INFO", "gateway", "gateway.ready", "Remote gateway is listening.", nil)
 	select {
 	case <-ctx.Done():
 		return nil
@@ -202,17 +211,27 @@ func run(ctx context.Context, connect bool, restore io.Reader) error {
 	}
 }
 
-func main() {
+// version reads the repository's VERSION file for the app's about screen.
+func version(root string) string {
+	raw, err := os.ReadFile(filepath.Join(root, "VERSION"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func main() { os.Exit(startRemote()) }
+
+func startRemote() int {
+	root, _ := backend.FindProjectRoot()
+	defer diagnostics.Start(root, "gateway")()
 	connect := flag.Bool("connect", false, "enable the outbound tunnel to the configured VPS")
-	restore := flag.Bool("restore-chat", false, "read an idle conversation from standard input at startup")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	var input io.Reader
-	if *restore {
-		input = os.Stdin
+	if err := run(ctx, *connect); err != nil {
+		diagnostics.Failure("gateway", "startup", err)
+		return 1
 	}
-	if err := run(ctx, *connect, input); err != nil {
-		log.Fatal(err)
-	}
+	return 0
 }
