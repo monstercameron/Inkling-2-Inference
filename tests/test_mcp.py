@@ -335,7 +335,7 @@ class McpServerAndApiTest(unittest.TestCase):
         # tools/list
         res_list = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         tool_names = [t["name"] for t in res_list.json()["result"]["tools"]]
-        self.assertEqual(tool_names, ["inkling_status", "inkling_chat", "voice_list", "voice_set", "web_search", "web_fetch"])
+        self.assertEqual(tool_names, ["inkling_decide", "inkling_status", "inkling_chat", "voice_list", "voice_set", "web_search", "web_fetch"])
 
         # tools/call voice_list
         res_vlist = self.client.post("/mcp", json={

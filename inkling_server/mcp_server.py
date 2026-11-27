@@ -3,12 +3,18 @@
 import json
 from typing import Any
 
+from .decision import DecisionRequest
 from .settings import Settings
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "inkling-studio", "version": "1.0.0"}
 
 MCP_SERVER_TOOLS = [
+    {
+        "name": "inkling_decide",
+        "description": "Score structured choice, yes/no, or ordinal decisions using the local KnowLine System 1 model.",
+        "inputSchema": DecisionRequest.model_json_schema(),
+    },
     {
         "name": "inkling_status",
         "description": "Get Inkling Studio's model state, GPU memory, Windows memory, and last generation metrics.",
@@ -119,7 +125,7 @@ def _err(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-async def handle_mcp_request(payload: Any, service, voice_manager=None, search_manager=None) -> dict[str, Any] | None:
+async def handle_mcp_request(payload: Any, service, voice_manager=None, search_manager=None, decision_service=None) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP request; returns None for notifications."""
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _err(None, -32600, "Invalid JSON-RPC 2.0 request.")
@@ -152,6 +158,14 @@ async def handle_mcp_request(payload: Any, service, voice_manager=None, search_m
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             return _err(req_id, -32602, "Tool arguments must be an object.")
+        if name == "inkling_decide":
+            if decision_service is None:
+                return _ok(req_id, {"content": [{"type": "text", "text": "Decision service is unavailable."}], "isError": True})
+            try:
+                result = await decision_service.decide(arguments)
+                return _ok(req_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}], "isError": False})
+            except Exception as exc:
+                return _ok(req_id, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
         if name == "inkling_status":
             st = service.status()
             return _ok(req_id, {
