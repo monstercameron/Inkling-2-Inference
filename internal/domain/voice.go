@@ -18,8 +18,8 @@ const (
 	WakeRMSSpeaking           = 0.011
 	WakeTargetSampleRate      = 16000
 	WakeFrameSamples          = 512 // 32 ms at 16 kHz (matches Silero VAD)
-	WakeMaxPrerollFrames      = 18  // ~576 ms
-	WakeHangoverFrames        = 24  // ~768 ms
+	WakeMaxPrerollFrames      = 14  // ~448 ms
+	WakeHangoverFrames        = 12  // ~384 ms
 )
 
 // BargeInAction represents the domain decision after a wake-word ducked dictation completes.

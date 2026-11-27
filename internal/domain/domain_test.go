@@ -78,6 +78,17 @@ func TestChatDomainThreadOperationsAndAttachments(t *testing.T) {
 	if len(sys) < 4 {
 		t.Fatalf("expected system messages for persona, memory, search, fs, dialog; got %d", len(sys))
 	}
+
+	// Multi-round tool call collapses into ONE assistant render turn bubble
+	grouped := GroupMessagesForRender([]ChatMessage{
+		{ID: "u1", Role: "user", Content: "Save my todos"},
+		{ID: "a1", Role: "assistant", Content: "Saving...", Reasoning: "Step 1", ReasoningMs: 1200, ToolRuns: []ToolRunInfo{{Name: "memory_save", State: "done", Summary: "Saved preference"}}},
+		{ID: "t1", Role: "tool", ToolName: "memory_save", Content: `{"ok":true}`},
+		{ID: "a2", Role: "assistant", Content: "Saved your todos!", Reasoning: "Step 2", ReasoningMs: 800},
+	})
+	if len(grouped) != 2 || grouped[1].Role != "assistant" || grouped[1].Content != "Saved your todos!" || len(grouped[1].ToolRuns) != 1 || grouped[1].ReasoningMs != 2000 {
+		t.Fatalf("unexpected grouped render turns: %+v", grouped)
+	}
 }
 
 func TestWakeGatePrerollAndHangover(t *testing.T) {

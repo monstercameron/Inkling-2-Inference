@@ -315,6 +315,81 @@ func ReorderThreads(threads []Thread, id string, delta int) []Thread {
 	return out
 }
 
+// RenderTurn groups consecutive assistant/tool messages from a multi-round tool turn
+// into a single unified display bubble while preserving raw messages for OpenAI history.
+type RenderTurn struct {
+	Anchor      ChatMessage // Primary message ID for Retry/Fork/Listen
+	Role        string      // "user" | "assistant"
+	Content     string
+	Images      []string
+	Reasoning   string
+	ReasoningMs int64
+	ToolRuns    []ToolRunInfo
+	Metrics     *GenerationMetrics
+	Error       bool
+	IsLast      bool
+}
+
+func GroupMessagesForRender(msgs []ChatMessage) []RenderTurn {
+	var turns []RenderTurn
+	i := 0
+	for i < len(msgs) {
+		m := msgs[i]
+		if m.Role == "tool" {
+			i++
+			continue
+		}
+		if m.Role == "user" {
+			turns = append(turns, RenderTurn{
+				Anchor:  m,
+				Role:    "user",
+				Content: m.Content,
+				Images:  m.Images,
+				Error:   m.Error,
+			})
+			i++
+			continue
+		}
+		// Collapse consecutive assistant + tool rounds into one assistant turn bubble.
+		turn := RenderTurn{
+			Anchor: m,
+			Role:   "assistant",
+		}
+		var reasonParts []string
+		var lastContent string
+		for i < len(msgs) && msgs[i].Role != "user" {
+			cur := msgs[i]
+			if cur.Role == "assistant" {
+				turn.Anchor = cur
+				if strings.TrimSpace(cur.Reasoning) != "" {
+					reasonParts = append(reasonParts, strings.TrimSpace(cur.Reasoning))
+				}
+				turn.ReasoningMs += cur.ReasoningMs
+				if len(cur.ToolRuns) > 0 {
+					turn.ToolRuns = append(turn.ToolRuns, cur.ToolRuns...)
+				}
+				if strings.TrimSpace(cur.Content) != "" {
+					lastContent = cur.Content
+				}
+				if cur.Metrics != nil {
+					turn.Metrics = cur.Metrics
+				}
+				if cur.Error {
+					turn.Error = true
+				}
+			}
+			i++
+		}
+		turn.Content = lastContent
+		turn.Reasoning = strings.Join(reasonParts, "\n\n---\n\n")
+		turns = append(turns, turn)
+	}
+	if len(turns) > 0 {
+		turns[len(turns)-1].IsLast = true
+	}
+	return turns
+}
+
 // SummarizeToolResult formats a short status pill summary for a completed tool call.
 func SummarizeToolResult(name string, result map[string]any) (ok bool, summary string) {
 	if errVal, exists := result["error"]; exists && errVal != nil && fmt.Sprint(errVal) != "" {

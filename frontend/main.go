@@ -597,13 +597,11 @@ func App() ui.Node {
 			),
 		)
 	} else {
-		msgNodes := make([]ui.Node, 0, len(activeThread.Messages))
-		for _, m := range activeThread.Messages {
-			if m.Role == "tool" {
-				continue
-			}
-			msg := m
-			isAsst := msg.Role == "assistant"
+		turns := domain.GroupMessagesForRender(activeThread.Messages)
+		msgNodes := make([]ui.Node, 0, len(turns))
+		for _, turn := range turns {
+			msg := turn.Anchor
+			isAsst := turn.Role == "assistant"
 			isSpeaking := isAsst && vui.SpeakingMsgID == msg.ID
 			bubbleCls := "msg-row user"
 			if isAsst {
@@ -617,9 +615,9 @@ func App() ui.Node {
 			}
 
 			var imgGrid ui.Node
-			if len(msg.Images) > 0 {
-				thumbs := make([]ui.Node, 0, len(msg.Images))
-				for idx, src := range msg.Images {
+			if len(turn.Images) > 0 {
+				thumbs := make([]ui.Node, 0, len(turn.Images))
+				for idx, src := range turn.Images {
 					thumbs = append(thumbs, Div(
 						ClassStr("msg-img-card"),
 						Img(Src(src), Attr("alt", fmt.Sprintf("Image %d", idx+1))),
@@ -630,19 +628,19 @@ func App() ui.Node {
 			}
 
 			var reasoningNode ui.Node
-			if msg.Reasoning != "" {
-				sec := float64(msg.ReasoningMs) / 1000.0
+			if turn.Reasoning != "" {
+				sec := float64(turn.ReasoningMs) / 1000.0
 				reasoningNode = Details(
 					ClassStr("reasoning-box"),
 					Summary(fmt.Sprintf("Thought for %.1fs", sec)),
-					Pre(ClassStr("reasoning-text"), msg.Reasoning),
+					Pre(ClassStr("reasoning-text"), turn.Reasoning),
 				)
 			}
 
 			var toolNodes ui.Node
-			if len(msg.ToolRuns) > 0 {
-				pills := make([]ui.Node, 0, len(msg.ToolRuns))
-				for _, tr := range msg.ToolRuns {
+			if len(turn.ToolRuns) > 0 {
+				pills := make([]ui.Node, 0, len(turn.ToolRuns))
+				for _, tr := range turn.ToolRuns {
 					cls := "tool-pill " + tr.State
 					label := tr.Name
 					if tr.Summary != "" {
@@ -654,22 +652,23 @@ func App() ui.Node {
 			}
 
 			var statsNode ui.Node
-			if msg.Metrics != nil && (msg.Metrics.TTFT > 0 || msg.Metrics.TPS > 0 || msg.Metrics.TTSRenderSeconds > 0) {
+			if turn.Metrics != nil && (turn.Metrics.TTFT > 0 || turn.Metrics.TPS > 0 || turn.Metrics.TTSRenderSeconds > 0) {
 				var parts []string
-				if msg.Metrics.TTFT > 0 {
-					parts = append(parts, fmt.Sprintf("TTFT %.2fs", msg.Metrics.TTFT))
+				if turn.Metrics.TTFT > 0 {
+					parts = append(parts, fmt.Sprintf("TTFT %.2fs", turn.Metrics.TTFT))
 				}
-				if msg.Metrics.TPS > 0 {
-					parts = append(parts, fmt.Sprintf("%.1f tok/s", msg.Metrics.TPS))
+				if turn.Metrics.TPS > 0 {
+					parts = append(parts, fmt.Sprintf("%.1f tok/s", turn.Metrics.TPS))
 				}
-				if msg.Metrics.TTSRenderSeconds > 0 {
-					parts = append(parts, fmt.Sprintf("TTS %.2fs (%s)", msg.Metrics.TTSRenderSeconds, msg.Metrics.TTSEngine))
+				if turn.Metrics.TTSRenderSeconds > 0 {
+					parts = append(parts, fmt.Sprintf("TTS %.2fs (%s)", turn.Metrics.TTSRenderSeconds, turn.Metrics.TTSEngine))
 				}
 				statsNode = Span(ClassStr("msg-stats"), strings.Join(parts, " · "))
 			}
 
+			turnContent := turn.Content
 			var speakBtn ui.Node
-			if isAsst && st.Voice.TTS.Available && strings.TrimSpace(msg.Content) != "" {
+			if isAsst && st.Voice.TTS.Available && strings.TrimSpace(turnContent) != "" {
 				btnCls := "speak-btn"
 				lbl := "Listen"
 				if isSpeaking {
@@ -681,7 +680,7 @@ func App() ui.Node {
 					}
 				}
 				speakBtn = Button(ClassStr(btnCls), Type("button"), OnClick(func() {
-					sharedVoice.SpeakFullMessage(msg.ID, msg.Content, func(id string, sec float64, eng string) {
+					sharedVoice.SpeakFullMessage(msg.ID, turnContent, func(id string, sec float64, eng string) {
 						t := findCurrentThread()
 						for idx := range t.Messages {
 							if t.Messages[idx].ID == id {
@@ -700,13 +699,13 @@ func App() ui.Node {
 
 			var bodyContent ui.Node
 			if isAsst {
-				if msg.Content == "" && threadRunning && msg.ID == activeThread.Messages[len(activeThread.Messages)-1].ID {
+				if turnContent == "" && threadRunning && turn.IsLast {
 					bodyContent = Div(ClassStr("typing-dots"), Span(), Span(), Span())
 				} else {
-					bodyContent = renderMarkdownBlocks(msg.Content)
+					bodyContent = renderMarkdownBlocks(turnContent)
 				}
 			} else {
-				bodyContent = Div(ClassStr("user-text"), msg.Content)
+				bodyContent = Div(ClassStr("user-text"), turnContent)
 			}
 
 			avatar := ui.Node(nil)
@@ -728,7 +727,7 @@ func App() ui.Node {
 						Div(
 							ClassStr("msg-actions"),
 							speakBtn,
-							Button(ClassStr("mini-btn"), Type("button"), OnClick(func() { copyToClipboard(msg.Content) }), "Copy"),
+							Button(ClassStr("mini-btn"), Type("button"), OnClick(func() { copyToClipboard(turnContent) }), "Copy"),
 							Button(ClassStr("mini-btn"), Type("button"), Disabled(threadRunning), OnClick(func() {
 								t := findCurrentThread()
 								if trimmed, ok := domain.TrimMessagesForRetry(t.Messages, msg.ID); ok {

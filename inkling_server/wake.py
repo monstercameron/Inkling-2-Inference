@@ -290,8 +290,8 @@ class WakeEngineSession:
         else:
             self._silence_frames += 1
 
-        # End of utterance (~576 ms trailing silence) or max armed clip (~6 s)
-        if self._silence_frames >= 18 or len(self._speech_buf) >= FRAME_BYTES * 190:
+        # End of utterance (~320 ms trailing silence) or max armed clip (~6 s)
+        if self._silence_frames >= 10 or len(self._speech_buf) >= FRAME_BYTES * 190:
             return await self._finalize_armed_utterance()
         return None
 
@@ -301,8 +301,8 @@ class WakeEngineSession:
         self._reset_utterance()
         self._preroll.clear()
 
-        # Ignore tiny clicks / pops (< 128 ms of speech)
-        if speech_frames < 4 or len(raw_pcm) < FRAME_BYTES * 6:
+        # Ignore tiny clicks / pops (< 96 ms of speech)
+        if speech_frames < 3 or len(raw_pcm) < FRAME_BYTES * 5:
             return None
 
         wav = pcm16_to_wav(raw_pcm, SAMPLE_RATE)

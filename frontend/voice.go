@@ -864,7 +864,14 @@ func (vc *VoiceController) handleWakeTriggered(wakeWord, initialCmd string) {
 		return
 	}
 	wasSpeaking := vc.activeSpeech != nil
+	w := vc.wake
 	vc.mu.Unlock()
+
+	// Always reset backend WakeEngineSession back to "armed" immediately so it never
+	// lingers in followup mode and fires phantom wake.command events on ambient speech.
+	if w != nil && !w.cancelled && !w.socket.IsUndefined() && !w.socket.IsNull() && w.socket.Get("readyState").Int() == 1 {
+		w.socket.Call("send", `{"type":"wake.cancel_followup"}`)
+	}
 
 	cleanInit := strings.TrimSpace(initialCmd)
 	if wasSpeaking && cleanInit != "" && domain.IsDisengagePhrase(cleanInit) {
@@ -880,6 +887,23 @@ func (vc *VoiceController) handleWakeTriggered(wakeWord, initialCmd string) {
 		playWakeChime("ack")
 		return
 	}
+
+	// Fast-path single-breath command ("Computer, list my to dos"): submit immediately
+	// with zero extra STT WebSocket round-trip or 2s wait!
+	if cleanInit != "" {
+		if wasSpeaking {
+			vc.StopSpeech()
+		}
+		if vc.onCutOff != nil {
+			vc.onCutOff()
+		}
+		playWakeChime("send")
+		if vc.onSubmit != nil {
+			vc.onSubmit(cleanInit, true)
+		}
+		return
+	}
+
 	if wasSpeaking {
 		vc.SetSpeechDucked(true, false)
 	}
@@ -890,7 +914,7 @@ func (vc *VoiceController) handleWakeTriggered(wakeWord, initialCmd string) {
 	vc.emitUI()
 	vc.mu.Unlock()
 
-	vc.StartDictation(true, true, wasSpeaking, wakeWord, cleanInit, "")
+	vc.StartDictation(true, true, wasSpeaking, wakeWord, "", "")
 }
 
 // ToggleDictation starts or finishes manual microphone dictation.
@@ -925,11 +949,20 @@ func (vc *VoiceController) CancelDictation(restoreDucked bool) {
 		baseText = d.baseText
 	}
 	vc.syncWakeSensitivityLocked()
-	if vc.wake != nil && !vc.wake.cancelled {
-		vc.setWakePausedLocked(false)
-	}
+	hasWake := vc.wake != nil && !vc.wake.cancelled
 	vc.emitUI()
 	vc.mu.Unlock()
+	if hasWake {
+		go func() {
+			time.Sleep(320 * time.Millisecond)
+			vc.mu.Lock()
+			if vc.dictation == nil && vc.wake != nil && !vc.wake.cancelled {
+				vc.setWakePausedLocked(false)
+				vc.emitUI()
+			}
+			vc.mu.Unlock()
+		}()
+	}
 
 	if d != nil {
 		d.closeResources()
@@ -1353,7 +1386,7 @@ func (vc *VoiceController) StopDictationCommit() {
 	if !ws.IsUndefined() && !ws.IsNull() && ws.Get("readyState").Int() == 1 {
 		ws.Call("send", `{"type":"input_audio_buffer.commit"}`)
 		go func() {
-			time.Sleep(3 * time.Second)
+			time.Sleep(900 * time.Millisecond)
 			d.mu.Lock()
 			still := !d.cancelled && d.phase == "finishing"
 			finalTxt := d.combinedText()
@@ -1378,11 +1411,20 @@ func (vc *VoiceController) finalizeCommittedDictation(d *DictationRun, fullText 
 	vc.uiState.CooldownActive = false
 	vc.uiState.CooldownImminent = false
 	vc.syncWakeSensitivityLocked()
-	if vc.wake != nil && !vc.wake.cancelled {
-		vc.setWakePausedLocked(false)
-	}
+	hasWake := vc.wake != nil && !vc.wake.cancelled
 	vc.emitUI()
 	vc.mu.Unlock()
+	if hasWake {
+		go func() {
+			time.Sleep(320 * time.Millisecond)
+			vc.mu.Lock()
+			if vc.dictation == nil && vc.wake != nil && !vc.wake.cancelled {
+				vc.setWakePausedLocked(false)
+				vc.emitUI()
+			}
+			vc.mu.Unlock()
+		}()
+	}
 
 	d.closeResources()
 
@@ -1427,6 +1469,6 @@ func (vc *VoiceController) finalizeCommittedDictation(d *DictationRun, fullText 
 		if d.fromWake {
 			playWakeChime("send")
 		}
-		vc.onSubmit(clean, false)
+		vc.onSubmit(clean, d.fromWake)
 	}
 }
