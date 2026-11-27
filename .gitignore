@@ -13,6 +13,7 @@ coverage/
 bin/
 gwc_assets/dist/*
 !gwc_assets/dist/.gitkeep
+test-artifacts/
 
 # Local user settings, personal memory, caches, and logs
 settings.json

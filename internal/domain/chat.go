@@ -7,11 +7,23 @@ import (
 
 const MaxImageAttachments = 10
 
+// WithTTSMetrics returns a copy of m carrying a speech render time and engine.
+// It never mutates m, which may be shared with a stored thread snapshot.
+func WithTTSMetrics(m *GenerationMetrics, renderSeconds float64, engine string) *GenerationMetrics {
+	next := GenerationMetrics{}
+	if m != nil {
+		next = *m
+	}
+	next.TTSRenderSeconds = renderSeconds
+	next.TTSEngine = engine
+	return &next
+}
+
 // CountUserTurns returns the number of user turns in a thread.
 func CountUserTurns(t Thread) int {
 	n := 0
 	for _, m := range t.Messages {
-		if m.Role == "user" {
+		if m.Role == "user" && m.Reminder == nil {
 			n++
 		}
 	}
@@ -101,6 +113,10 @@ func BuildUserMessage(id, prompt string, atts []Attachment) ChatMessage {
 // BuildOpenAIMessage converts a stored ChatMessage into an OpenAI /v1/chat/completions message map.
 func BuildOpenAIMessage(m ChatMessage, includeReasoning bool) map[string]any {
 	out := map[string]any{"role": m.Role}
+	content := m.Content
+	if m.Role == "user" && m.Reminder != nil {
+		content = FormatReminderPromptForModel(m)
+	}
 	if m.Role == "user" && len(m.Images) > 0 {
 		parts := make([]map[string]any, 0, len(m.Images)+1)
 		for _, img := range m.Images {
@@ -109,15 +125,15 @@ func BuildOpenAIMessage(m ChatMessage, includeReasoning bool) map[string]any {
 				"image_url": map[string]any{"url": img},
 			})
 		}
-		if strings.TrimSpace(m.Content) != "" {
+		if strings.TrimSpace(content) != "" {
 			parts = append(parts, map[string]any{
 				"type": "text",
-				"text": m.Content,
+				"text": content,
 			})
 		}
 		out["content"] = parts
 	} else {
-		out["content"] = m.Content
+		out["content"] = content
 	}
 	if len(m.ToolCalls) > 0 {
 		out["tool_calls"] = m.ToolCalls
@@ -219,8 +235,12 @@ func BuildSkills(opts ComposerOptions, hasSearch, hasFS, hasNotify, hasMemory, h
 	}
 	if hasNotify {
 		skills = append(skills, SkillSpec{
-			Name:         "notifications_and_timers",
-			Instructions: "Use notify_send or notify_schedule for user reminders, timers, and alerts.",
+			Name: "notifications_and_timers",
+			Instructions: "Use notify_send for immediate alerts and notify_schedule, notify_list, notify_update, and notify_cancel for contextual thread reminders and timers. " +
+				"Scheduled reminders fire both an alert and a prompt back into the thread where they were created so you can read them with full conversation history. " +
+				"Include relevant context (counts, targets, doses, steps, or conditions) when scheduling. " +
+				"Before a reminder fires, use notify_list, notify_update (with adjust_seconds or revised title/message/context), or notify_cancel when the user increases or decreases amounts/intervals, pushes a reminder back, pulls it closer, cancels it, or already completed it. " +
+				"When a scheduled reminder fires in a thread, review recent thread messages first: add helpful context, recognize if it was already completed or superseded, reflect any increases or decreases, and push back, reschedule, or cancel follow-up reminders as needed.",
 		})
 	}
 	if hasMemory {
@@ -322,6 +342,7 @@ type RenderTurn struct {
 	Role        string      // "user" | "assistant"
 	Content     string
 	Images      []string
+	Reminder    *ReminderMeta
 	Reasoning   string
 	ReasoningMs int64
 	ToolRuns    []ToolRunInfo
@@ -341,11 +362,12 @@ func GroupMessagesForRender(msgs []ChatMessage) []RenderTurn {
 		}
 		if m.Role == "user" {
 			turns = append(turns, RenderTurn{
-				Anchor:  m,
-				Role:    "user",
-				Content: m.Content,
-				Images:  m.Images,
-				Error:   m.Error,
+				Anchor:   m,
+				Role:     "user",
+				Content:  m.Content,
+				Images:   m.Images,
+				Reminder: m.Reminder,
+				Error:    m.Error,
 			})
 			i++
 			continue
@@ -414,6 +436,45 @@ func SummarizeToolResult(name string, result map[string]any) (ok bool, summary s
 		if p, okStr := result["path"].(string); okStr && p != "" {
 			return true, "Read " + p
 		}
+	case "notify_send":
+		if title, okStr := result["title"].(string); okStr && title != "" {
+			return true, "Sent · " + SanitizeTitle(title)
+		}
+		return true, "Alert sent"
+	case "notify_schedule":
+		if sec, okNum := result["delay_seconds"].(float64); okNum && sec > 0 {
+			return true, "In " + FormatReminderDuration(sec)
+		}
+		if sec, okNum := result["scheduled_seconds"].(float64); okNum && sec > 0 {
+			return true, "In " + FormatReminderDuration(sec)
+		}
+		return true, "Scheduled"
+	case "notify_list":
+		if n, okNum := result["count"].(int); okNum {
+			return true, fmt.Sprintf("%d pending", n)
+		}
+		if n, okNum := result["count"].(float64); okNum {
+			return true, fmt.Sprintf("%d pending", int(n))
+		}
+	case "notify_update":
+		if sec, okNum := result["remaining_seconds"].(float64); okNum && sec > 0 {
+			return true, "Updated · " + FormatReminderDuration(sec)
+		}
+		return true, "Updated"
+	case "notify_cancel":
+		if n, okNum := result["cancelled_count"].(int); okNum {
+			if n == 1 {
+				return true, "Cancelled reminder"
+			}
+			return true, fmt.Sprintf("Cancelled %d", n)
+		}
+		if n, okNum := result["cancelled_count"].(float64); okNum {
+			if int(n) == 1 {
+				return true, "Cancelled reminder"
+			}
+			return true, fmt.Sprintf("Cancelled %d", int(n))
+		}
+		return true, "Cancelled"
 	}
 	return true, "Completed"
 }

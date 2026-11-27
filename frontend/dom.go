@@ -126,7 +126,7 @@ func fetchSSEStream(ctx context.Context, path string, payload any, onData func(j
 	decoder := js.Global().Get("TextDecoder").New()
 	streamOpts := js.Global().Get("Object").New()
 	streamOpts.Set("stream", true)
-	var buf strings.Builder
+	pending := ""
 
 	for {
 		if ctx.Err() != nil {
@@ -142,21 +142,30 @@ func fetchSSEStream(ctx context.Context, path string, payload any, onData func(j
 		val := chunkVal.Get("value")
 		if !val.IsUndefined() && !val.IsNull() {
 			piece := decoder.Call("decode", val, streamOpts).String()
-			buf.WriteString(piece)
-			content := buf.String()
+			if pending == "" {
+				pending = piece
+			} else {
+				pending += piece
+			}
 			for {
-				idx := strings.Index(content, "\n\n")
+				idx := strings.Index(pending, "\n\n")
 				if idx < 0 {
 					break
 				}
-				frame := content[:idx]
-				content = content[idx+2:]
-				for _, line := range strings.Split(frame, "\n") {
+				frame := pending[:idx]
+				pending = pending[idx+2:]
+				for frame != "" {
+					line, rest, found := strings.Cut(frame, "\n")
+					if found {
+						frame = rest
+					} else {
+						frame = ""
+					}
 					line = strings.TrimSpace(line)
 					if !strings.HasPrefix(line, "data: ") {
 						continue
 					}
-					data := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+					data := strings.TrimSpace(line[6:])
 					if data == "" || data == "[DONE]" {
 						continue
 					}
@@ -165,8 +174,6 @@ func fetchSSEStream(ctx context.Context, path string, payload any, onData func(j
 					}
 				}
 			}
-			buf.Reset()
-			buf.WriteString(content)
 		}
 	}
 	return nil
@@ -220,23 +227,134 @@ func localStorageGet(key string) string {
 	return v.String()
 }
 
-func localStorageSet(key, val string) {
+// localStorageSet persists a value and reports success. Quota or privacy-mode
+// exceptions surface as Go panics in syscall/js; they are recovered here so a
+// full storage never takes down the WebAssembly runtime.
+func localStorageSet(key, val string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
 	ls := js.Global().Get("localStorage")
 	if ls.IsUndefined() || ls.IsNull() {
-		return
+		return false
 	}
 	ls.Call("setItem", key, val)
+	return true
 }
 
-func copyToClipboard(text string) {
-	nav := js.Global().Get("navigator")
-	if !nav.IsUndefined() {
-		cb := nav.Get("clipboard")
-		if !cb.IsUndefined() && !cb.IsNull() {
+// applyDocumentPrefs mirrors locale and appearance onto <html> so the
+// portal-rendered overlays, scrollbars and form controls follow them too.
+func applyDocumentPrefs(lang, dir, theme, motion string) {
+	root := js.Global().Get("document").Get("documentElement")
+	root.Call("setAttribute", "lang", lang)
+	root.Call("setAttribute", "dir", dir)
+	if theme == "dark" || theme == "light" {
+		root.Call("setAttribute", "data-theme", theme)
+	} else {
+		root.Call("removeAttribute", "data-theme")
+	}
+	if motion == "reduce" {
+		root.Call("setAttribute", "data-motion", "reduce")
+	} else {
+		root.Call("removeAttribute", "data-motion")
+	}
+}
+
+// focusElement moves keyboard focus to an element by id.
+func focusElement(id string) {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return
+	}
+	el.Call("focus")
+}
+
+// detachBlurAndBlur clears any DOM onblur handler and blurs the element before
+// unmounting it, preventing browser removal-blur events from firing a released
+// Go WASM callback.
+func detachBlurAndBlur(id string) {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return
+	}
+	el.Set("onblur", js.Null())
+	el.Call("blur")
+}
+
+// isNearBottom reports whether a scroll container is within slack px of its end.
+func isNearBottom(id string, slack float64) bool {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return true
+	}
+	return el.Get("scrollHeight").Float()-el.Get("scrollTop").Float()-el.Get("clientHeight").Float() <= slack
+}
+
+// scrollMetrics returns a scroll container's offset and its distance from the end.
+func scrollMetrics(el js.Value) (top, gap float64) {
+	top = el.Get("scrollTop").Float()
+	return top, el.Get("scrollHeight").Float() - top - el.Get("clientHeight").Float()
+}
+
+// followToEnd scrolls a container to its end unless the reader scrolled it up
+// since lastTop (their scroll event may not have been delivered yet). It
+// returns the resulting offset and whether it followed.
+func followToEnd(id string, lastTop float64) (top float64, followed bool) {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return lastTop, true
+	}
+	if top, gap := scrollMetrics(el); gap > 48 && top < lastTop-2 {
+		return top, false
+	}
+	el.Set("scrollTop", el.Get("scrollHeight"))
+	return el.Get("scrollTop").Float(), true
+}
+
+// hideBootScreen removes the pre-WASM loading screen.
+func hideBootScreen() {
+	if b := js.Global().Get("document").Call("getElementById", "boot-banner"); !b.IsNull() && !b.IsUndefined() {
+		b.Set("hidden", true)
+	}
+}
+
+// copyToClipboard copies text and reports whether it worked. The async
+// Clipboard API only exists in secure contexts (HTTPS, localhost); plain-HTTP
+// LAN origins fall back to a synchronous execCommand("copy") on a hidden
+// textarea, which still runs inside the click's user activation.
+func copyToClipboard(text string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	g := js.Global()
+	if g.Get("isSecureContext").Truthy() {
+		if cb := g.Get("navigator").Get("clipboard"); cb.Truthy() && cb.Get("writeText").Truthy() {
 			cb.Call("writeText", text)
-			return
+			return true
 		}
 	}
+	doc := g.Get("document")
+	ta := doc.Call("createElement", "textarea")
+	ta.Set("value", text)
+	ta.Call("setAttribute", "readonly", "")
+	ta.Call("setAttribute", "aria-hidden", "true")
+	st := ta.Get("style")
+	st.Set("position", "fixed")
+	st.Set("top", "-1000px")
+	st.Set("opacity", "0")
+	active := doc.Get("activeElement")
+	doc.Get("body").Call("appendChild", ta)
+	ta.Call("select")
+	ok = doc.Call("execCommand", "copy").Truthy()
+	ta.Call("remove")
+	if active.Truthy() && active.Get("focus").Truthy() {
+		active.Call("focus", map[string]any{"preventScroll": true})
+	}
+	return ok
 }
 
 func buildWSURL(path string) string {
@@ -265,6 +383,26 @@ func setDocumentTitle(title string) {
 	}
 	lastDocTitle = title
 	js.Global().Get("document").Set("title", title)
+}
+
+// setElementValue updates the live DOM .value property of an input or textarea
+// (since setting the HTML value attribute alone does not clear user-edited textareas).
+func setElementValue(id, val string) {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return
+	}
+	if el.Get("value").String() != val {
+		el.Set("value", val)
+	}
+}
+
+func getElementValue(id string) string {
+	el := js.Global().Get("document").Call("getElementById", id)
+	if el.IsNull() || el.IsUndefined() {
+		return ""
+	}
+	return el.Get("value").String()
 }
 
 // copyFloat32ArrayBytes copies a Web Audio Float32Array into a Go byte slice
@@ -313,6 +451,8 @@ func browserNotify(title, body string) {
 }
 
 // readJSFileList converts a browser FileList into Inkling image/data attachments.
+// Snapshots File references synchronously before spawning a goroutine so clearing
+// input.value right after OnChange never empties the live FileList mid-read.
 func readJSFileList(fileList js.Value, onDone func([]domain.Attachment)) {
 	if fileList.IsNull() || fileList.IsUndefined() {
 		return
@@ -321,13 +461,19 @@ func readJSFileList(fileList js.Value, onDone func([]domain.Attachment)) {
 	if count <= 0 {
 		return
 	}
+	files := make([]js.Value, 0, count)
+	for i := 0; i < count; i++ {
+		f := fileList.Index(i)
+		if !f.IsUndefined() && !f.IsNull() {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
 	go func() {
-		out := make([]domain.Attachment, 0, count)
-		for i := 0; i < count; i++ {
-			f := fileList.Index(i)
-			if f.IsUndefined() || f.IsNull() {
-				continue
-			}
+		out := make([]domain.Attachment, 0, len(files))
+		for _, f := range files {
 			name := f.Get("name").String()
 			mime := strings.ToLower(f.Get("type").String())
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
@@ -452,4 +598,22 @@ func playWakeChime(kind string) {
 		osc.Call("start", now+n.start)
 		osc.Call("stop", now+n.start+n.dur+0.02)
 	}
+}
+
+// focusElementWhenReady focuses an element, retrying briefly while it is still
+// inert or detached (e.g. right after a modal closes and re-enables the shell).
+func focusElementWhenReady(id string) {
+	go func() {
+		for i := 0; i < 20; i++ {
+			doc := js.Global().Get("document")
+			el := doc.Call("getElementById", id)
+			if !el.IsNull() && !el.IsUndefined() && !el.Call("closest", "[inert]").Truthy() {
+				el.Call("focus")
+				if doc.Get("activeElement").Equal(el) {
+					return
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 }

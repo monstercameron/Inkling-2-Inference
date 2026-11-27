@@ -178,21 +178,22 @@ func ExtractSpeakableSentences(fullText string, startIndex int, flush bool) (sen
 	if cursor > len(fullText) {
 		return nil, len(fullText)
 	}
-	isInsideFence := func(pos int) bool {
-		return strings.Count(fullText[:pos], "```")%2 == 1
-	}
+	// Compute fence parity once up to startIndex and toggle incrementally (O(delta) instead of O(N^2)).
+	insideFence := strings.Count(fullText[:cursor], "```")%2 == 1
 	for cursor < len(fullText) {
-		if isInsideFence(cursor) {
+		if insideFence {
 			closeIdx := strings.Index(fullText[cursor:], "```")
 			if closeIdx < 0 {
 				break
 			}
 			cursor += closeIdx + 3
+			insideFence = false
 			continue
 		}
 		relFence := strings.Index(fullText[cursor:], "```")
 		if relFence == 0 {
 			cursor += 3
+			insideFence = true
 			continue
 		}
 		segEnd := len(fullText)
@@ -284,7 +285,9 @@ type WakeGate struct {
 	phase           float64
 	frame           [WakeFrameSamples]int16
 	frameUsed       int
-	preroll         [][]int16
+	prerollRing     [WakeMaxPrerollFrames][WakeFrameSamples]int16
+	prerollHead     int
+	prerollLen      int
 	RMSThreshold    float64
 	Paused          bool
 	gateOpen        bool
@@ -306,7 +309,8 @@ func (g *WakeGate) SetPaused(paused bool) {
 	if paused {
 		g.gateOpen = false
 		g.activeFramesRem = 0
-		g.preroll = nil
+		g.prerollHead = 0
+		g.prerollLen = 0
 	}
 }
 
@@ -360,25 +364,29 @@ func (g *WakeGate) handleFrame() []WakeGateEvent {
 		sumSq += f * f
 	}
 	rms := math.Sqrt(sumSq / float64(WakeFrameSamples))
-	cp := make([]int16, WakeFrameSamples)
-	copy(cp, g.frame[:])
 
-	var events []WakeGateEvent
 	if rms >= g.RMSThreshold {
+		var events []WakeGateEvent
 		if !g.gateOpen {
 			g.gateOpen = true
+			events = make([]WakeGateEvent, 0, g.prerollLen+2)
 			events = append(events, WakeGateEvent{Type: "gate_open", RMS: rms})
-			for _, pre := range g.preroll {
-				events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(pre)})
+			for k := 0; k < g.prerollLen; k++ {
+				slot := (g.prerollHead + k) % WakeMaxPrerollFrames
+				events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(g.prerollRing[slot][:])})
 			}
-			g.preroll = nil
+			g.prerollHead = 0
+			g.prerollLen = 0
+		} else {
+			events = make([]WakeGateEvent, 0, 1)
 		}
 		g.activeFramesRem = WakeHangoverFrames
-		events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(cp)})
+		events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(g.frame[:])})
 		return events
 	}
 	if g.gateOpen {
-		events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(cp)})
+		events := make([]WakeGateEvent, 0, 2)
+		events = append(events, WakeGateEvent{Type: "audio", Audio: encodeInt16Frame(g.frame[:])})
 		g.activeFramesRem--
 		if g.activeFramesRem <= 0 {
 			g.gateOpen = false
@@ -386,9 +394,14 @@ func (g *WakeGate) handleFrame() []WakeGateEvent {
 		}
 		return events
 	}
-	g.preroll = append(g.preroll, cp)
-	if len(g.preroll) > WakeMaxPrerollFrames {
-		g.preroll = g.preroll[1:]
+	// Idle path: zero-allocation fixed ring-buffer overwrite (0 heap allocs/sec while listening).
+	if g.prerollLen < WakeMaxPrerollFrames {
+		slot := (g.prerollHead + g.prerollLen) % WakeMaxPrerollFrames
+		g.prerollRing[slot] = g.frame
+		g.prerollLen++
+	} else {
+		g.prerollRing[g.prerollHead] = g.frame
+		g.prerollHead = (g.prerollHead + 1) % WakeMaxPrerollFrames
 	}
 	return nil
 }

@@ -21,6 +21,7 @@ All commits and releases in this repository MUST follow **Semantic Versioning (S
 - **Python + Golang only**: Do not add Node.js, npm, Vite, or custom JavaScript/TypeScript source files (`*.js`, `*.cjs`, `*.mjs`, `*.ts`). Go's standard `wasm_exec.js` is copied from `GOROOT` into the gitignored `gwc_assets/dist/` folder at build time.
 - **Keep domain logic strictly separated from rendering**:
   - `internal/domain/`: Pure Go domain models, chat/tool/thread rules, Markdown/GFM-table/chart parsing, voice/barge-in decisions, and PCM16/WakeGate DSP. Must have **zero** `syscall/js`, DOM, or `GoWebComponents/v8/ui` imports and remain natively unit-testable via `go test ./internal/domain/...`.
+  - `internal/e2e/`: Pure-Go Playwright (`github.com/mxschmitt/playwright-go`) browser E2E test framework (`harness.go`, `mock_backend.go`, `ui_test.go`) exercising the compiled GWC v8 WASM app through `internal/webhost`.
   - `frontend/`: GoWebComponents v8 WASM presentation views (`main.go`, `panels.go`, `markdown_view.go`) and thin browser I/O adapters (`dom.go`, `chat_service.go`, `voice.go`) that delegate business rules to `internal/domain`.
   - `cmd/desktop/` & `cmd/web/`: Native Windows WebView2 Desktop + System Tray client and standalone LAN web host.
   - `inkling_server/`: Python FastAPI + CUDA/Triton inference backend, OpenAI `/v1` API, MCP client/server, voice, search, memory, and browser automation.
@@ -39,9 +40,10 @@ Before committing changes, run the relevant checks:
 # Rebuild GWC WASM, Web server, and Windows Desktop + System Tray app
 go run ./tools/build -target all
 
-# Go static analysis, unit tests, and desktop smoke test
+# Go static analysis, unit tests, Go Playwright E2E UI tests, and desktop smoke test
 go vet ./internal/... ./cmd/... ./tools/...
-go test -v ./internal/...
+go test -v ./internal/domain/... ./internal/backend/... ./internal/webhost/... ./internal/l10n/... ./frontend/view/...
+go test -v -timeout 180s ./internal/e2e/...
 go run ./cmd/desktop --smoke-test
 
 # Python backend tests

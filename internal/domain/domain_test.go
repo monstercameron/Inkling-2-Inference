@@ -137,3 +137,17 @@ func TestDecodeFloat32LEAndPCM16Into(t *testing.T) {
 		t.Fatalf("unexpected PCM16 extremes: %x", pcm)
 	}
 }
+
+func TestWithTTSMetricsCopies(t *testing.T) {
+	orig := &GenerationMetrics{TTFT: 0.5, TPS: 40}
+	got := WithTTSMetrics(orig, 1.25, "kokoro")
+	if got == orig || orig.TTSRenderSeconds != 0 || orig.TTSEngine != "" {
+		t.Fatalf("original mutated: %+v", orig)
+	}
+	if got.TTFT != 0.5 || got.TPS != 40 || got.TTSRenderSeconds != 1.25 || got.TTSEngine != "kokoro" {
+		t.Fatalf("unexpected copy: %+v", got)
+	}
+	if n := WithTTSMetrics(nil, 2, "magpie"); n.TTSRenderSeconds != 2 || n.TTSEngine != "magpie" {
+		t.Fatalf("nil input: %+v", n)
+	}
+}

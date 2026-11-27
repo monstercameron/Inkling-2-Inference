@@ -247,9 +247,12 @@ class ChatAPITest(unittest.TestCase):
         # Validate notification and applet DOM tools + capability status
         st = self.client.get("/api/status").json()
         self.assertTrue(st["notify"]["available"])
-        self.assertEqual(st["notify"]["tool_count"], 2)
+        self.assertEqual(st["notify"]["tool_count"], 5)
         ntools = [t["function"]["name"] for t in self.client.get("/api/notify/tools").json()["tools"]]
-        self.assertEqual(ntools, ["notify_send", "notify_schedule"])
+        self.assertEqual(
+            ntools,
+            ["notify_send", "notify_schedule", "notify_list", "notify_update", "notify_cancel"],
+        )
         self.assertTrue(st["applets"]["available"])
         self.assertEqual(st["applets"]["tool_count"], 4)
         self.assertGreaterEqual(st["applets"]["preset_count"], 10)

@@ -5,7 +5,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"inkling-studio/frontend/view"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -16,19 +18,19 @@ import (
 
 // VoiceUIState represents the reactive snapshot rendered by the GWC Voice UI.
 type VoiceUIState struct {
-	Phase              string  // "idle" | "connecting" | "recording" | "finishing"
-	Label              string
-	Detail             string
-	ElapsedSec         int
-	CooldownActive     bool
-	CooldownProgress   float64
-	CooldownRemainMs   int64
-	CooldownImminent   bool
-	AudioDucked        bool
-	WakeMode           string // "off" | "armed" | "paused" | "triggered" | "hearing"
-	SpeakingMsgID      string
-	SpeakingState      string // "" | "loading" | "playing"
-	SpeakingDucked     bool
+	Phase            string // "idle" | "connecting" | "recording" | "finishing"
+	Label            view.Txt
+	Detail           view.Txt
+	ElapsedSec       int
+	CooldownActive   bool
+	CooldownProgress float64
+	CooldownRemainMs int64
+	CooldownImminent bool
+	AudioDucked      bool
+	WakeMode         string // "off" | "armed" | "paused" | "triggered" | "hearing"
+	SpeakingMsgID    string
+	SpeakingState    string // "" | "loading" | "playing"
+	SpeakingDucked   bool
 }
 
 type speechQueueItem struct {
@@ -44,54 +46,54 @@ type readyAudioClip struct {
 }
 
 type SpeechRun struct {
-	mu           sync.Mutex
-	msgID        string
-	cancelled    bool
-	ducked       bool
-	hasReal      bool
-	finishedIn   bool
-	cursor       int
-	profile      domain.VoiceProfile
-	audio        js.Value
-	tempURLs     []string
-	synthCh      chan speechQueueItem
-	playCh       chan readyAudioClip
-	stopCh       chan struct{}
-	renderSec    float64
-	onMetrics    func(msgID string, renderSec float64, engine string)
+	mu         sync.Mutex
+	msgID      string
+	cancelled  bool
+	ducked     bool
+	hasReal    bool
+	finishedIn bool
+	cursor     int
+	profile    domain.VoiceProfile
+	audio      js.Value
+	tempURLs   []string
+	synthCh    chan speechQueueItem
+	playCh     chan readyAudioClip
+	stopCh     chan struct{}
+	renderSec  float64
+	onMetrics  func(msgID string, renderSec float64, engine string)
 }
 
 type DictationRun struct {
-	mu                 sync.Mutex
-	cancelled          bool
-	phase              string
-	fromWake           bool
-	autoSend           bool
-	duckedBargeIn      bool
-	wakeWord           string
-	baseText           string
-	finalText          string
-	partialText        string
-	hasReceivedText    bool
-	startedAt          time.Time
-	lastTextAt         time.Time
-	postWordTimeoutMs  int64
-	initialWakeMs      int64
-	sharedAudioCtx     bool
-	sharedMedia        bool
-	wsReady            bool
-	pendingAudio       [][]byte
-	socket             js.Value
-	audioCtx           js.Value
-	media              js.Value
-	source             js.Value
-	processor          js.Value
-	gain               js.Value
-	procCb             js.Func
-	onMsgCb            js.Func
-	onErrCb            js.Func
-	onCloseCb          js.Func
-	stopTicker         chan struct{}
+	mu                sync.Mutex
+	cancelled         bool
+	phase             string
+	fromWake          bool
+	autoSend          bool
+	duckedBargeIn     bool
+	wakeWord          string
+	baseText          string
+	finalText         string
+	partialText       string
+	hasReceivedText   bool
+	startedAt         time.Time
+	lastTextAt        time.Time
+	postWordTimeoutMs int64
+	initialWakeMs     int64
+	sharedAudioCtx    bool
+	sharedMedia       bool
+	wsReady           bool
+	pendingAudio      [][]byte
+	socket            js.Value
+	audioCtx          js.Value
+	media             js.Value
+	source            js.Value
+	processor         js.Value
+	gain              js.Value
+	procCb            js.Func
+	onMsgCb           js.Func
+	onErrCb           js.Func
+	onCloseCb         js.Func
+	stopTicker        chan struct{}
 }
 
 type WakeRun struct {
@@ -113,21 +115,24 @@ type WakeRun struct {
 
 type VoiceController struct {
 	mu sync.Mutex
+	// Remote chat keeps follow-up audio on the original wake stream, including
+	// samples already queued while the laptop recognizes the wake word.
+	serverWakeFollowup bool
 
 	uiState       VoiceUIState
 	lastEmittedUI VoiceUIState
 	hasEmittedUI  bool
 	onUIChange    func(VoiceUIState)
-	onPromptSet func(string)
-	onSubmit    func(promptText string, cutOffFirst bool)
-	onCutOff    func()
-	onNotify    func(title, msg string)
-	onError     func(msg string)
-	getProfile  func() domain.VoiceProfile
-	getWakeWord func() string
-	getWakeSens func() float64
-	getAutoSend func() bool
-	getFillers  func() bool
+	onPromptSet   func(string)
+	onSubmit      func(promptText string, cutOffFirst bool)
+	onCutOff      func()
+	onNotify      func(title, msg view.Txt)
+	onError       func(msg view.Txt)
+	getProfile    func() domain.VoiceProfile
+	getWakeWord   func() string
+	getWakeSens   func() float64
+	getAutoSend   func() bool
+	getFillers    func() bool
 
 	activeSpeech *SpeechRun
 	speechDucked bool
@@ -157,7 +162,7 @@ func (vc *VoiceController) emitUI() {
 		return
 	}
 	snap := vc.uiState
-	if vc.hasEmittedUI && snap == vc.lastEmittedUI {
+	if vc.hasEmittedUI && reflect.DeepEqual(snap, vc.lastEmittedUI) {
 		return
 	}
 	vc.lastEmittedUI = snap
@@ -347,6 +352,26 @@ func (vc *VoiceController) SpeakFullMessage(msgID, text string, onMetrics func(s
 	sp.Finish(clean)
 }
 
+// RetargetSpeech moves a streaming speech run onto the next assistant message
+// of the same turn (a tool-call follow-up round). The run's metrics and the
+// UI's speaking highlight both follow it, because the collapsed turn bubble is
+// keyed on the turn's latest assistant message.
+func (vc *VoiceController) RetargetSpeech(sp *SpeechRun, msgID string) {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	sp.msgID = msgID
+	sp.cursor = 0
+	sp.mu.Unlock()
+	vc.mu.Lock()
+	if vc.activeSpeech == sp {
+		vc.uiState.SpeakingMsgID = msgID
+		vc.emitUI()
+	}
+	vc.mu.Unlock()
+}
+
 func (sp *SpeechRun) RefreshProfile(p domain.VoiceProfile) {
 	sp.mu.Lock()
 	sp.profile = p
@@ -408,8 +433,10 @@ func (sp *SpeechRun) Finish(fullText string) {
 	close(sp.synthCh)
 }
 
+var speechStripReplacer = strings.NewReplacer("*", "", "_", "", "`", "", "#", "", ">", "", "|", "")
+
 func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
-	clean := strings.TrimSpace(strings.NewReplacer("*", "", "_", "", "`", "", "#", "", ">", "", "|", "").Replace(chunk))
+	clean := strings.TrimSpace(speechStripReplacer.Replace(chunk))
 	if clean == "" {
 		return
 	}
@@ -487,7 +514,7 @@ func (vc *VoiceController) synthesizeSingleChunk(sp *SpeechRun, item speechQueue
 		if !resp.Get("ok").Bool() {
 			if resp.Get("status").Int() == 503 && attempt == 0 {
 				select {
-				case <-time.After(300 * time.Millisecond):
+				case <-time.After(150 * time.Millisecond):
 					continue
 				case <-sp.stopCh:
 					return ""
@@ -687,7 +714,7 @@ func (vc *VoiceController) startWakeListening() {
 	if md.IsUndefined() || md.IsNull() {
 		vc.StopWakeListening()
 		if vc.onError != nil {
-			vc.onError("Microphone access requires localhost or HTTPS.")
+			vc.onError(view.Msg("errors.micInsecure"))
 		}
 		return
 	}
@@ -704,12 +731,21 @@ func (vc *VoiceController) startWakeListening() {
 	if err != nil {
 		vc.StopWakeListening()
 		if vc.onError != nil {
-			vc.onError("Microphone denied for wake listening: " + err.Error())
+			vc.onError(view.Msg("errors.wakeMicDenied", view.Args{"error": err.Error()}))
 		}
 		return
 	}
 
+	if w.cancelled {
+		tracks := media.Call("getTracks")
+		for i := 0; i < tracks.Length(); i++ {
+			tracks.Index(i).Call("stop")
+		}
+		return
+	}
+	w.media = media
 	ws := js.Global().Get("WebSocket").New(buildWSURL("/api/voice/wake"))
+	w.socket = ws
 	ws.Set("binaryType", "arraybuffer")
 	readyCh := make(chan error, 1)
 
@@ -748,7 +784,22 @@ func (vc *VoiceController) startWakeListening() {
 			default:
 			}
 		case "wake.detected":
-			go vc.handleWakeTriggered(msg.WakeWord, "")
+			if vc.serverWakeFollowup {
+				vc.mu.Lock()
+				vc.uiState.WakeMode = "triggered"
+				vc.emitUI()
+				vc.mu.Unlock()
+				playWakeChime("ack")
+			} else {
+				go vc.handleWakeTriggered(msg.WakeWord, "")
+			}
+		case "wake.timeout", "wake.armed":
+			if vc.serverWakeFollowup && !w.paused {
+				vc.mu.Lock()
+				vc.uiState.WakeMode = "armed"
+				vc.emitUI()
+				vc.mu.Unlock()
+			}
 		case "wake.command":
 			go vc.handleWakeTriggered(msg.WakeWord, msg.Command)
 		}
@@ -774,14 +825,14 @@ func (vc *VoiceController) startWakeListening() {
 		if err != nil {
 			vc.StopWakeListening()
 			if vc.onError != nil {
-				vc.onError(err.Error())
+				vc.onError(view.RawText(err.Error()))
 			}
 			return
 		}
 	case <-time.After(12 * time.Second):
 		vc.StopWakeListening()
 		if vc.onError != nil {
-			vc.onError("Wake engine timed out.")
+			vc.onError(view.Msg("errors.wakeTimeout"))
 		}
 		return
 	}
@@ -790,8 +841,15 @@ func (vc *VoiceController) startWakeListening() {
 	if acCtor.IsUndefined() {
 		acCtor = js.Global().Get("webkitAudioContext")
 	}
+	if w.cancelled {
+		return
+	}
 	audioCtx := acCtor.New()
+	w.audioCtx = audioCtx
 	_, _ = awaitPromise(audioCtx.Call("resume"))
+	if w.cancelled {
+		return
+	}
 	sr := audioCtx.Get("sampleRate").Float()
 	gate := domain.NewWakeGate(sr)
 
@@ -805,9 +863,6 @@ func (vc *VoiceController) startWakeListening() {
 		w.mu.Unlock()
 		return
 	}
-	w.media = media
-	w.socket = ws
-	w.audioCtx = audioCtx
 	w.source = source
 	w.processor = proc
 	w.gain = gain
@@ -864,7 +919,7 @@ func (vc *VoiceController) startWakeListening() {
 		if vc.getWakeWord != nil {
 			ww = vc.getWakeWord()
 		}
-		vc.onNotify("Wake word active", fmt.Sprintf("Say \"%s\" anytime — even while Inkling speaks — to duck audio and interrupt.", ww))
+		vc.onNotify(view.Msg("toast.wakeActive"), view.Msg("toast.wakeActiveBody", view.Args{"word": ww}))
 	}
 }
 
@@ -1081,14 +1136,14 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 	vc.uiState.Phase = "connecting"
 	vc.uiState.AudioDucked = keepDucked
 	if keepDucked {
-		vc.uiState.Label = fmt.Sprintf("“%s” heard — audio ducked…", strings.Title(wakeWord))
-		vc.uiState.Detail = `Speak to interrupt, or say "never mind" / Esc to resume`
+		vc.uiState.Label = view.Msg("voice.ph.duckedStart", view.Args{"word": wakeWord})
+		vc.uiState.Detail = view.Msg("voice.dt.duckedStart")
 	} else if fromWake {
-		vc.uiState.Label = fmt.Sprintf("“%s” heard — starting mic…", strings.Title(wakeWord))
-		vc.uiState.Detail = "Warming local Nemotron ASR"
+		vc.uiState.Label = view.Msg("voice.ph.wakeStarting", view.Args{"word": wakeWord})
+		vc.uiState.Detail = view.Msg("voice.dt.warming")
 	} else {
-		vc.uiState.Label = "Starting microphone…"
-		vc.uiState.Detail = "Connecting to local Nemotron ASR"
+		vc.uiState.Label = view.Msg("voice.ph.starting")
+		vc.uiState.Detail = view.Msg("voice.dt.connecting")
 	}
 	vc.emitUI()
 	vc.mu.Unlock()
@@ -1141,7 +1196,7 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 		if err != nil {
 			vc.CancelDictation(true)
 			if vc.onError != nil {
-				vc.onError("Microphone access denied: " + err.Error())
+				vc.onError(view.Msg("errors.micDenied", view.Args{"error": err.Error()}))
 			}
 			return
 		}
@@ -1238,7 +1293,7 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 			default:
 				go vc.CancelDictation(true)
 				if vc.onError != nil {
-					vc.onError(msg.Message)
+					vc.onError(view.RawText(msg.Message))
 				}
 			}
 		case "conversation.item.input_audio_transcription.delta":
@@ -1307,14 +1362,14 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 		if err != nil {
 			vc.CancelDictation(true)
 			if vc.onError != nil {
-				vc.onError(err.Error())
+				vc.onError(view.RawText(err.Error()))
 			}
 			return
 		}
 	case <-time.After(60 * time.Second):
 		vc.CancelDictation(true)
 		if vc.onError != nil {
-			vc.onError("Local Nemotron ASR did not become ready in time.")
+			vc.onError(view.Msg("errors.asrTimeout"))
 		}
 		return
 	}
@@ -1339,14 +1394,14 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 	vc.mu.Lock()
 	vc.uiState.Phase = "recording"
 	if d.duckedBargeIn {
-		vc.uiState.Label = fmt.Sprintf("“%s” heard — audio ducked", strings.Title(d.wakeWord))
-		vc.uiState.Detail = `Speak to interrupt (1.3s pause sends), or say "never mind" / Esc to resume`
+		vc.uiState.Label = view.Msg("voice.ph.ducked", view.Args{"word": d.wakeWord})
+		vc.uiState.Detail = view.Msg("voice.dt.duckedListen", view.Args{"seconds": float64(d.postWordTimeoutMs) / 1000})
 	} else if d.fromWake {
-		vc.uiState.Label = fmt.Sprintf("“%s” heard — listening…", strings.Title(d.wakeWord))
-		vc.uiState.Detail = "Speak now — auto-sends 1.3s after your last word"
+		vc.uiState.Label = view.Msg("voice.ph.wakeListening", view.Args{"word": d.wakeWord})
+		vc.uiState.Detail = view.Msg("voice.dt.wakeListen", view.Args{"seconds": float64(d.postWordTimeoutMs) / 1000})
 	} else {
-		vc.uiState.Label = "Listening…"
-		vc.uiState.Detail = "Live dictation — auto-finishes 1.3s after your last word"
+		vc.uiState.Label = view.Msg("voice.ph.listening")
+		vc.uiState.Detail = view.Msg("voice.dt.dictation", view.Args{"seconds": float64(d.postWordTimeoutMs) / 1000})
 	}
 	vc.emitUI()
 	vc.mu.Unlock()
@@ -1410,21 +1465,21 @@ func (vc *VoiceController) runCooldownLoop(d *DictationRun) {
 				vc.uiState.CooldownRemainMs = tenthsMs
 				vc.uiState.CooldownImminent = showCooldown && remMs <= 650
 				if showCooldown {
-					secStr := fmt.Sprintf("%.1fs", float64(tenthsMs)/1000.0)
+					secs := view.Args{"seconds": float64(tenthsMs) / 1000.0}
 					if ducked {
 						if hasText {
-							vc.uiState.Detail = "Interrupting in " + secStr + " — keep talking to reset"
+							vc.uiState.Detail = view.Msg("voice.dt.interruptIn", secs)
 						} else {
-							vc.uiState.Detail = "Resuming audio in " + secStr + " — speak to interrupt"
+							vc.uiState.Detail = view.Msg("voice.dt.resumeIn", secs)
 						}
 					} else if fromWake {
 						if hasText {
-							vc.uiState.Detail = "Sending in " + secStr + " — keep talking to reset"
+							vc.uiState.Detail = view.Msg("voice.dt.sendIn", secs)
 						} else {
-							vc.uiState.Detail = "Listening… timing out in " + secStr
+							vc.uiState.Detail = view.Msg("voice.dt.timeoutIn", secs)
 						}
 					} else {
-						vc.uiState.Detail = "Finishing in " + secStr + " — keep talking to reset"
+						vc.uiState.Detail = view.Msg("voice.dt.finishIn", secs)
 					}
 				}
 				vc.emitUI()
@@ -1452,8 +1507,8 @@ func (vc *VoiceController) StopDictationCommit() {
 	ws := d.socket
 	d.mu.Unlock()
 	vc.uiState.Phase = "finishing"
-	vc.uiState.Label = "Finishing transcript…"
-	vc.uiState.Detail = "Committing final words"
+	vc.uiState.Label = view.Msg("voice.ph.finishing")
+	vc.uiState.Detail = view.Msg("voice.dt.committing")
 	vc.uiState.CooldownActive = false
 	vc.emitUI()
 	vc.mu.Unlock()

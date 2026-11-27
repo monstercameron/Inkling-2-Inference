@@ -242,12 +242,23 @@ type ToolRunInfo struct {
 	Summary    string `json:"summary"`
 }
 
+type ReminderMeta struct {
+	ID           string  `json:"id,omitempty"`
+	Title        string  `json:"title"`
+	Message      string  `json:"message"`
+	Context      string  `json:"context,omitempty"`
+	ScheduledAt  string  `json:"scheduled_at,omitempty"`
+	FiredAt      string  `json:"fired_at,omitempty"`
+	DelaySeconds float64 `json:"delay_seconds,omitempty"`
+}
+
 type ChatMessage struct {
 	ID          string             `json:"id"`
 	Role        string             `json:"role"` // "user" | "assistant" | "tool"
 	Content     string             `json:"content"`
 	Images      []string           `json:"images,omitempty"`
 	DataNames   []string           `json:"data_names,omitempty"`
+	Reminder    *ReminderMeta      `json:"reminder,omitempty"`
 	Reasoning   string             `json:"reasoning,omitempty"`
 	ReasoningMs int64              `json:"reasoning_ms,omitempty"`
 	ToolCalls   []ToolCall         `json:"tool_calls,omitempty"`

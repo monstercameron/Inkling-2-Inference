@@ -231,20 +231,24 @@ func parseAppletPresetBlock(raw string) (string, string) {
 }
 
 func isHorizontalRule(s string) bool {
-	clean := strings.ReplaceAll(s, " ", "")
-	if len(clean) < 3 {
-		return false
-	}
-	ch := clean[0]
-	if ch != '-' && ch != '*' && ch != '_' {
-		return false
-	}
-	for i := 1; i < len(clean); i++ {
-		if clean[i] != ch {
+	var ch byte
+	count := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' {
+			continue
+		}
+		if count == 0 {
+			if c != '-' && c != '*' && c != '_' {
+				return false
+			}
+			ch = c
+		} else if c != ch {
 			return false
 		}
+		count++
 	}
-	return true
+	return count >= 3
 }
 
 func parseHeading(s string) (int, string, bool) {
@@ -300,12 +304,18 @@ func parseListItem(s string) (bool, string, bool) {
 
 // ParseInline parses inline code, bold, italic, strikethrough, and safe http(s) links.
 func ParseInline(text string) []InlineSpan {
+	if text == "" {
+		return nil
+	}
+	// Fast path: plain text without any inline syntax delimiters needs zero scanning or copying.
+	if !strings.ContainsAny(text, "`*~[") {
+		return []InlineSpan{{Kind: InlineText, Text: text}}
+	}
 	var spans []InlineSpan
-	var buf strings.Builder
-	flush := func() {
-		if buf.Len() > 0 {
-			spans = append(spans, InlineSpan{Kind: InlineText, Text: buf.String()})
-			buf.Reset()
+	plainStart := 0
+	flush := func(end int) {
+		if end > plainStart {
+			spans = append(spans, InlineSpan{Kind: InlineText, Text: text[plainStart:end]})
 		}
 	}
 	n := len(text)
@@ -313,36 +323,40 @@ func ParseInline(text string) []InlineSpan {
 		if text[i] == '`' {
 			end := strings.IndexByte(text[i+1:], '`')
 			if end >= 0 {
-				flush()
+				flush(i)
 				spans = append(spans, InlineSpan{Kind: InlineCode, Text: text[i+1 : i+1+end]})
 				i += end + 2
+				plainStart = i
 				continue
 			}
 		}
 		if i+1 < n && text[i] == '*' && text[i+1] == '*' {
 			end := strings.Index(text[i+2:], "**")
 			if end > 0 {
-				flush()
+				flush(i)
 				spans = append(spans, InlineSpan{Kind: InlineBold, Text: text[i+2 : i+2+end]})
 				i += end + 4
+				plainStart = i
 				continue
 			}
 		}
 		if i+1 < n && text[i] == '~' && text[i+1] == '~' {
 			end := strings.Index(text[i+2:], "~~")
 			if end > 0 {
-				flush()
+				flush(i)
 				spans = append(spans, InlineSpan{Kind: InlineStrike, Text: text[i+2 : i+2+end]})
 				i += end + 4
+				plainStart = i
 				continue
 			}
 		}
 		if text[i] == '*' && (i+1 < n && text[i+1] != ' ' && text[i+1] != '*') {
 			end := strings.IndexByte(text[i+1:], '*')
 			if end > 0 {
-				flush()
+				flush(i)
 				spans = append(spans, InlineSpan{Kind: InlineItalic, Text: text[i+1 : i+1+end]})
 				i += end + 2
+				plainStart = i
 				continue
 			}
 		}
@@ -355,18 +369,18 @@ func ParseInline(text string) []InlineSpan {
 					label := text[i+1 : i+1+closeBracket]
 					href := strings.TrimSpace(text[urlStart : urlStart+closeParen])
 					if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
-						flush()
+						flush(i)
 						spans = append(spans, InlineSpan{Kind: InlineLink, Text: label, Href: href})
 						i = urlStart + closeParen + 1
+						plainStart = i
 						continue
 					}
 				}
 			}
 		}
-		buf.WriteByte(text[i])
 		i++
 	}
-	flush()
+	flush(n)
 	return spans
 }
 

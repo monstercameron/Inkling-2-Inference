@@ -1,19 +1,25 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>Inkling Studio · GoWebComponents</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0a1020" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <title>Inkling Studio</title>
   <link rel="icon" type="image/png" href="/agent-icon.png">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <div id="boot-banner" class="boot-banner" role="status">
-    <span class="boot-spinner" aria-hidden="true"></span>
-    <span id="boot-text">Starting GoWebComponents v8 runtime…</span>
+  <div id="boot-banner" class="boot" role="progressbar" aria-label="Inkling Studio" aria-busy="true">
+    <div>
+      <img class="boot-mark" src="/agent-icon.png" alt="" width="92" height="92">
+      <div class="boot-bar" aria-hidden="true"></div>
+      <p id="boot-text" class="boot-error" hidden></p>
+    </div>
   </div>
   <div id="app"></div>
+  <div id="overlay-root"></div>
   <script src="/wasm_exec.js"></script>
   <script>
     (async () => {
@@ -27,7 +33,7 @@
         go.run(inst.instance);
       } catch (e) {
         const t = document.getElementById("boot-text");
-        if (t) t.textContent = "GWC startup failed: " + (e && e.message ? e.message : e);
+        if (t) { t.hidden = false; t.textContent = String(e && e.message ? e.message : e); }
       }
     })();
   </script>
