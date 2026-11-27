@@ -1,0 +1,203 @@
+/* ==========================================================================
+   Inkling design tokens. Loaded before app.css (Studio) and mobile.css
+   (Inkling Remote). See docs/design-tokens.md.
+
+   1. Reference tokens (--ref-*): the raw palette. Used ONLY in this file.
+   2. Semantic tokens: what features use. Colors are defined once with
+      light-dark(), so a theme is just `color-scheme` on <html>:
+        no data-theme        → light dark (follow the system)
+        data-theme="dark"    → dark
+        data-theme="light"   → light
+   3. Scales: type, weight, radius, space, layers (z), motion, layout.
+
+   Feature CSS never uses raw colors, font sizes, weights, radii or large
+   z-indexes; one-off transparencies are color-mix() of a semantic token.
+   internal/designtokens enforces this.
+   ========================================================================== */
+
+/* ---------- 1. Reference palette ---------- */
+:root {
+  /* Ink: dark-theme surfaces and text */
+  --ref-ink-950: #0a1020;
+  --ref-ink-900: #111a2e;
+  --ref-ink-850: #16213a;
+  --ref-ink-800: #1c2946;
+  --ref-ink-overlay: #040812;
+  --ref-ink-text-1: #e8eef7;
+  --ref-ink-text-2: #aebcd0;
+  --ref-ink-text-3: #8b9cb5;
+  --ref-ink-line: #94b2dc;
+  /* Paper: light-theme surfaces and text */
+  --ref-paper-50: #f4f7fb;
+  --ref-paper-0: #ffffff;
+  --ref-paper-100: #f2f5fa;
+  --ref-paper-200: #e7edf6;
+  --ref-paper-text-1: #0e192c;
+  --ref-paper-text-2: #3a4860;
+  --ref-paper-text-3: #55647c;
+  --ref-paper-line: #0f1e3c;
+  /* Hues */
+  --ref-teal-200: #6ff0dc;
+  --ref-teal-300: #5eead4;
+  --ref-teal-400: #2dd4bf;
+  --ref-teal-600: #0d9488;
+  --ref-teal-700: #0f766e;
+  --ref-teal-800: #115e59;
+  --ref-teal-950: #032b26;
+  --ref-violet-300: #b4a0ff;
+  --ref-violet-400: #a78bfa;
+  --ref-violet-500: #8b5cf6;
+  --ref-violet-700: #6d28d9;
+  --ref-rose-400: #fb7185;
+  --ref-rose-600: #e11d48;
+  --ref-rose-700: #be123c;
+  --ref-amber-400: #fbbf24;
+  --ref-amber-700: #b45309;
+  --ref-green-400: #4ade80;
+  --ref-green-700: #15803d;
+  --ref-sky-300: #7dd3fc;
+  --ref-sky-400: #38bdf8;
+  --ref-sky-500: #0ea5e9;
+  --ref-blue-600: #2563eb;
+  --ref-white: #ffffff;
+  --ref-black: #000000;
+}
+
+/* ---------- 2. Semantic tokens ---------- */
+:root { color-scheme: light dark; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+
+:root {
+  /* Canvas and surfaces */
+  --bg: light-dark(var(--ref-paper-50), var(--ref-ink-950));
+  --bg-glow-1: light-dark(color-mix(in srgb, var(--ref-teal-600) 10%, transparent), color-mix(in srgb, var(--ref-teal-400) 13%, transparent));
+  --bg-glow-2: light-dark(color-mix(in srgb, var(--ref-violet-700) 7%, transparent), color-mix(in srgb, var(--ref-violet-500) 10%, transparent));
+  --surface: light-dark(var(--ref-paper-0), var(--ref-ink-900));
+  --surface-2: light-dark(var(--ref-paper-100), var(--ref-ink-850));
+  --surface-3: light-dark(var(--ref-paper-200), var(--ref-ink-800));
+  --surface-glass: light-dark(color-mix(in srgb, var(--ref-paper-0) 80%, transparent), color-mix(in srgb, var(--ref-ink-900) 72%, transparent));
+
+  /* Lines */
+  --line: light-dark(color-mix(in srgb, var(--ref-paper-line) 11%, transparent), color-mix(in srgb, var(--ref-ink-line) 14%, transparent));
+  --line-strong: light-dark(color-mix(in srgb, var(--ref-paper-line) 24%, transparent), color-mix(in srgb, var(--ref-ink-line) 30%, transparent));
+
+  /* Text */
+  --text: light-dark(var(--ref-paper-text-1), var(--ref-ink-text-1));
+  --text-2: light-dark(var(--ref-paper-text-2), var(--ref-ink-text-2));
+  --text-3: light-dark(var(--ref-paper-text-3), var(--ref-ink-text-3));
+
+  /* Accent (brand teal) and its roles */
+  --accent: light-dark(var(--ref-teal-700), var(--ref-teal-300));
+  --accent-strong: light-dark(var(--ref-teal-800), var(--ref-teal-400));
+  --accent-ink: light-dark(var(--ref-white), var(--ref-teal-950));   /* text on --accent */
+  --accent-text: light-dark(var(--ref-teal-700), var(--ref-teal-200)); /* accent-colored text */
+  --accent-soft: light-dark(color-mix(in srgb, var(--ref-teal-600) 10%, transparent), color-mix(in srgb, var(--ref-teal-300) 13%, transparent));
+  --accent-line: color-mix(in srgb, var(--accent) 30%, transparent);  /* accent-tinted borders */
+  --accent-glow: color-mix(in srgb, var(--accent-strong) 28%, transparent); /* accent shadows */
+
+  /* Secondary hue */
+  --violet: light-dark(var(--ref-violet-700), var(--ref-violet-300));
+  --violet-soft: light-dark(color-mix(in srgb, var(--ref-violet-700) 10%, transparent), color-mix(in srgb, var(--ref-violet-400) 16%, transparent));
+
+  /* Status */
+  --danger: light-dark(var(--ref-rose-700), var(--ref-rose-400));
+  --danger-soft: light-dark(color-mix(in srgb, var(--ref-rose-600) 8%, transparent), color-mix(in srgb, var(--ref-rose-400) 14%, transparent));
+  --on-danger: var(--ref-white);
+  --warn: light-dark(var(--ref-amber-700), var(--ref-amber-400));
+  --ok: light-dark(var(--ref-green-700), var(--ref-green-400));
+  --focus: light-dark(var(--ref-blue-600), var(--ref-sky-300));
+
+  /* Overlays and effects */
+  --scrim: color-mix(in srgb, var(--ref-ink-overlay) 55%, transparent);
+  --scrim-soft: color-mix(in srgb, var(--ref-ink-overlay) 35%, transparent);
+  --scrim-strong: color-mix(in srgb, var(--ref-ink-overlay) 60%, transparent);
+  --sheen: color-mix(in srgb, var(--ref-white) 25%, transparent); /* inset highlight on filled buttons */
+  --knob: var(--ref-white);                                         /* switch thumbs */
+  --mask: var(--ref-black);                                         /* opaque stop in mask gradients */
+  --user-bubble: linear-gradient(135deg,
+    light-dark(color-mix(in srgb, var(--ref-teal-600) 12%, transparent), color-mix(in srgb, var(--ref-teal-400) 22%, transparent)),
+    light-dark(color-mix(in srgb, var(--ref-sky-500) 10%, transparent), color-mix(in srgb, var(--ref-sky-400) 16%, transparent)));
+
+  /* Elevation */
+  --shadow-ink: light-dark(color-mix(in srgb, var(--ref-paper-line) 8%, transparent), color-mix(in srgb, var(--ref-black) 35%, transparent));
+  --shadow-ink-2: light-dark(color-mix(in srgb, var(--ref-paper-line) 6%, transparent), color-mix(in srgb, var(--ref-black) 22%, transparent));
+  --shadow-ink-3: light-dark(color-mix(in srgb, var(--ref-paper-line) 16%, transparent), color-mix(in srgb, var(--ref-black) 45%, transparent));
+  --shadow-ink-4: light-dark(color-mix(in srgb, var(--ref-paper-line) 8%, transparent), color-mix(in srgb, var(--ref-black) 30%, transparent));
+  --shadow-1: 0 1px 2px var(--shadow-ink), 0 4px 14px var(--shadow-ink-2);
+  --shadow-2: 0 12px 40px var(--shadow-ink-3), 0 2px 8px var(--shadow-ink-4);
+  --shadow-glow: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 10px 40px color-mix(in srgb, var(--accent-strong) 18%, transparent);
+}
+
+/* ---------- 3. Scales ---------- */
+:root {
+  /* Type */
+  --font: "Inter var", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans", "Noto Sans Arabic", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+  --font-display: "Inter var", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, ui-monospace, monospace;
+  --text-2xs: 11.5px;  /* badges, counters */
+  --text-xs: 12.5px;   /* meta, captions, hints */
+  --text-sm: 13px;     /* secondary UI text, code */
+  --text-md: 14px;     /* controls, lists */
+  --text-base: 15px;   /* body and messages */
+  --text-lg: 16px;     /* inputs on phones (no zoom), emphasis */
+  --text-xl: 18px;     /* section and app-bar titles */
+  --text-2xl: 20px;
+  --text-3xl: 24px;
+  --text-4xl: 26px;    /* display */
+  --weight-regular: 400;
+  --weight-medium: 520;
+  --weight-semibold: 600;
+  --weight-strong: 650;
+  --weight-bold: 700;
+  --weight-heavy: 780;
+
+  /* Radius */
+  --r-2xs: 4px;
+  --r-xs: 6px;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-full: 999px;
+
+  /* Space (4px grid with half steps) */
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 10px;
+  --space-6: 12px;
+  --space-7: 14px;
+  --space-8: 16px;
+  --space-10: 20px;
+  --space-12: 24px;
+  --space-16: 32px;
+
+  /* Layers: every stacking level outside local (0–3) stacking */
+  --z-sticky: 20;        /* app bars, sticky headers */
+  --z-banner: 30;        /* connection banner */
+  --z-float: 40;         /* dismiss layers, FABs, a row hosting an open menu */
+  --z-popover: 50;       /* menus, popovers, bottom navigation */
+  --z-panel-scrim: 55;
+  --z-panel: 60;         /* overlaid side panels */
+  --z-drawer-scrim: 65;
+  --z-drawer: 70;        /* sidebar drawer */
+  --z-modal: 800;        /* dialogs */
+  --z-toast: 900;
+  --z-skip-link: 1000;
+  --z-boot: 2000;        /* pre-WASM boot screen */
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --t-fast: 140ms;
+  --t-med: 240ms;
+  --t-slow: 420ms;
+
+  /* Layout */
+  --sidebar-w: 288px;
+  --browser-w: 440px;
+  --content-w: 780px;
+  --topbar-h: 60px;
+}

@@ -46,6 +46,7 @@ func NewHandler(sup *backend.Supervisor, mode string, trayActive bool, lanPort .
 		"/":                   true,
 		"/index.html":         true,
 		"/app.css":            true,
+		"/tokens.css":         true,
 		"/wasm_exec.js":       true,
 		"/app.wasm":           true,
 		"/agent-icon.png":     true,

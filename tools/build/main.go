@@ -98,7 +98,7 @@ func main() {
 	}
 
 	// 1. Copy static GWC frontend files & matching wasm_exec.js + icons into gwc_assets/dist
-	for _, name := range []string{"index.html", "app.css"} {
+	for _, name := range []string{"index.html", "tokens.css", "app.css"} {
 		if err := copyFile(filepath.Join(root, "gwc_assets", "src", name), filepath.Join(distDir, name)); err != nil {
 			panic(err)
 		}

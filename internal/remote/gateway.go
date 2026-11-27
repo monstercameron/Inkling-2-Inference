@@ -338,6 +338,7 @@ var embedded = map[string]string{
 var built = map[string]string{
 	"mobile.wasm":    "application/wasm",
 	"mobile.css":     "text/css; charset=utf-8",
+	"tokens.css":     "text/css; charset=utf-8", // design tokens (docs/design-tokens.md)
 	"app.css":        "text/css; charset=utf-8", // Studio design system (transcript, Markdown, menus)
 	"agent-icon.png": "image/png",               // the mascot
 	"wasm_exec.js":   "text/javascript; charset=utf-8",
