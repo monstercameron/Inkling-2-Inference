@@ -4,8 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,5 +119,141 @@ func TestProxyHandlerFlushesSSEImmediately(t *testing.T) {
 	}
 	if elapsed > 25*time.Millisecond {
 		t.Fatalf("expected immediate SSE flush (<25ms), took %v", elapsed)
+	}
+}
+
+func TestNewSupervisorDefaultsAndEnvFlag(t *testing.T) {
+	t.Setenv("INKLING_EXTERNAL_BACKEND", "")
+	sup := NewSupervisor("/workspace", "")
+	if sup.BaseURL != DefaultURL || sup.ExternalOnly || sup.IsEmbedded() {
+		t.Fatalf("unexpected defaults: %+v", sup)
+	}
+	supTrim := NewSupervisor("/workspace", "http://127.0.0.1:9999///")
+	if supTrim.BaseURL != "http://127.0.0.1:9999" {
+		t.Fatalf("expected trailing slashes trimmed, got %q", supTrim.BaseURL)
+	}
+	t.Setenv("INKLING_EXTERNAL_BACKEND", "1")
+	ext := NewSupervisor("/workspace", "")
+	if !ext.ExternalOnly {
+		t.Fatal("expected ExternalOnly=true when INKLING_EXTERNAL_BACKEND=1")
+	}
+	// StopIfOwned on an unowned supervisor is a safe no-op.
+	ext.StopIfOwned(context.Background())
+}
+
+func TestFindProjectRootMarkers(t *testing.T) {
+	// Pass 1: inkling_server/app.py marker via INKLING_ROOT.
+	devRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(devRoot, "inkling_server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(devRoot, "inkling_server", "app.py"), []byte("# app"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INKLING_ROOT", devRoot)
+	got, err := FindProjectRoot()
+	if err != nil {
+		t.Fatalf("FindProjectRoot(dev) failed: %v", err)
+	}
+	if got != devRoot {
+		t.Fatalf("FindProjectRoot(dev) = %q, want %q", got, devRoot)
+	}
+}
+
+func TestLANIPsReturnsValidNonLoopbackIPv4(t *testing.T) {
+	ips1 := LANIPs()
+	ips2 := LANIPs()
+	if len(ips1) != len(ips2) {
+		t.Fatalf("expected cached LANIPs length %d, got %d", len(ips1), len(ips2))
+	}
+	for _, s := range ips1 {
+		ip := net.ParseIP(s)
+		if ip == nil || ip.To4() == nil || ip.IsLoopback() {
+			t.Fatalf("invalid LAN IP returned: %q", s)
+		}
+	}
+}
+
+func TestUnloadVoiceAndErrorHandling(t *testing.T) {
+	var unloadPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/voice/unload":
+			_ = json.NewDecoder(r.Body).Decode(&unloadPayload)
+			w.WriteHeader(http.StatusOK)
+		case "/api/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "unknown_state"})
+		case "/api/model/load":
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sup := NewSupervisor("", srv.URL)
+	if sup.IsRunning() {
+		t.Fatal("unknown status state should report IsRunning() == false")
+	}
+	if err := sup.UnloadVoice(context.Background()); err != nil {
+		t.Fatalf("UnloadVoice failed: %v", err)
+	}
+	if unloadPayload["target"] != "all" {
+		t.Fatalf("expected target=all in UnloadVoice payload, got %+v", unloadPayload)
+	}
+	if err := sup.LoadModel(context.Background()); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected 503 error from LoadModel, got %v", err)
+	}
+	// Restart must reject non-loopback hosts.
+	remote := NewSupervisor("", "http://192.0.2.10:8297")
+	if err := remote.Restart(context.Background()); err == nil {
+		t.Fatal("expected Restart to reject non-loopback host")
+	}
+}
+
+func TestProxyHandlerOriginRewriteAndBadGateway(t *testing.T) {
+	var seenOrigins []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenOrigins = append(seenOrigins, r.Header.Get("Origin"))
+		_, _ = w.Write([]byte("proxied"))
+	}))
+	defer upstream.Close()
+
+	sup := NewSupervisor("", upstream.URL)
+	proxySrv := httptest.NewServer(sup.ProxyHandler())
+	defer proxySrv.Close()
+
+	// Loopback Origin is rewritten to the backend URL.
+	reqLocal, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/api/ping", nil)
+	reqLocal.Header.Set("Origin", "http://localhost:8298")
+	respLocal, err := http.DefaultClient.Do(reqLocal)
+	if err != nil {
+		t.Fatalf("local origin request failed: %v", err)
+	}
+	body, _ := io.ReadAll(respLocal.Body)
+	respLocal.Body.Close()
+	if string(body) != "proxied" {
+		t.Fatalf("unexpected proxy body: %q", string(body))
+	}
+
+	// Non-loopback Origin must NOT be rewritten (preserves CSRF defense).
+	reqForeign, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/api/ping", nil)
+	reqForeign.Header.Set("Origin", "https://evil.example")
+	respForeign, err := http.DefaultClient.Do(reqForeign)
+	if err != nil {
+		t.Fatalf("foreign origin request failed: %v", err)
+	}
+	respForeign.Body.Close()
+
+	if len(seenOrigins) != 2 || seenOrigins[0] != upstream.URL || seenOrigins[1] != "https://evil.example" {
+		t.Fatalf("unexpected upstream Origin headers: %v", seenOrigins)
+	}
+
+	// Invalid BaseURL returns 502 Bad Gateway.
+	badSup := NewSupervisor("", "://bad-url")
+	rec := httptest.NewRecorder()
+	badSup.ProxyHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for invalid backend URL, got %d", rec.Code)
 	}
 }

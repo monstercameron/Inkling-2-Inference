@@ -59,3 +59,22 @@ func TestPairingCode(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthPollInterval(t *testing.T) {
+	cases := []struct {
+		state ConnState
+		want  time.Duration
+	}{
+		{ConnOnline, 15 * time.Second},
+		{ConnLaptopOffline, 5 * time.Second},
+		{ConnSignedOut, time.Minute},
+		{ConnChecking, 10 * time.Second},
+		{ConnUnreachable, 10 * time.Second},
+		{ConnOffline, 10 * time.Second},
+	}
+	for _, c := range cases {
+		if got := HealthPollInterval(c.state); got != c.want {
+			t.Errorf("HealthPollInterval(%q) = %v, want %v", c.state, got, c.want)
+		}
+	}
+}

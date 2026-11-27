@@ -248,3 +248,143 @@ func TestOpenFenceFlag(t *testing.T) {
 		t.Fatal("closed fence reported open")
 	}
 }
+
+func TestPushPromptHistory(t *testing.T) {
+	var hist []string
+	// Blank / whitespace-only prompts are ignored.
+	hist = PushPromptHistory(hist, "   \n\t ")
+	if len(hist) != 0 {
+		t.Fatalf("expected blank prompt to be ignored, got %v", hist)
+	}
+	for i := 1; i <= 12; i++ {
+		hist = PushPromptHistory(hist, "  prompt "+string(rune('A'+i-1))+"  ")
+	}
+	if len(hist) != 10 {
+		t.Fatalf("expected history capped at 10 items, got %d: %v", len(hist), hist)
+	}
+	if hist[0] != "prompt C" || hist[9] != "prompt L" {
+		t.Fatalf("unexpected cap window: first=%q last=%q", hist[0], hist[9])
+	}
+	// Re-pushing an existing item deduplicates and moves it to the end.
+	hist = PushPromptHistory(hist, "prompt E")
+	if len(hist) != 10 || hist[9] != "prompt E" {
+		t.Fatalf("expected deduplicated item at tail, got %v", hist)
+	}
+}
+
+func TestBuildUserMessage(t *testing.T) {
+	atts := []Attachment{
+		{Kind: "image", DataURL: "data:image/png;base64,AAA"},
+		{Kind: "image", DataURL: ""}, // empty data URL ignored
+		{Kind: "data", Name: "metrics.csv", Ext: "csv", Text: "a,b\n1,2"},
+	}
+	msg := BuildUserMessage("m1", "  Summarize this file  ", atts)
+	if msg.ID != "m1" || msg.Role != "user" {
+		t.Fatalf("unexpected message header: %+v", msg)
+	}
+	if len(msg.Images) != 1 || msg.Images[0] != "data:image/png;base64,AAA" {
+		t.Fatalf("unexpected images: %+v", msg.Images)
+	}
+	if len(msg.DataNames) != 1 || msg.DataNames[0] != "metrics.csv" {
+		t.Fatalf("unexpected data names: %+v", msg.DataNames)
+	}
+	if !strings.Contains(msg.Content, "Attached data file `metrics.csv`:\n```csv\na,b\n1,2\n```") ||
+		!strings.HasSuffix(msg.Content, "\n\nSummarize this file") {
+		t.Fatalf("unexpected combined content: %q", msg.Content)
+	}
+}
+
+func TestReorderThreads(t *testing.T) {
+	orig := []Thread{
+		{ID: "a1", Archived: false},
+		{ID: "arch", Archived: true},
+		{ID: "a2", Archived: false},
+		{ID: "a3", Archived: false},
+	}
+	// Moving a2 up (-1) skips over the archived thread and swaps with a1.
+	movedUp := ReorderThreads(orig, "a2", -1)
+	if movedUp[0].ID != "a2" || movedUp[1].ID != "arch" || movedUp[2].ID != "a1" || movedUp[3].ID != "a3" {
+		t.Fatalf("unexpected move-up order: %+v", movedUp)
+	}
+	// Original slice must remain unmutated.
+	if orig[0].ID != "a1" || orig[2].ID != "a2" {
+		t.Fatalf("ReorderThreads mutated input slice: %+v", orig)
+	}
+	// Out-of-bounds move and missing ID are safe no-ops.
+	if got := ReorderThreads(orig, "a1", -1); got[0].ID != "a1" {
+		t.Fatalf("expected top move-up to be no-op, got %+v", got)
+	}
+	if got := ReorderThreads(orig, "missing", 1); len(got) != len(orig) || got[0].ID != "a1" {
+		t.Fatalf("expected missing ID to be no-op, got %+v", got)
+	}
+}
+
+func TestActiveVoiceProfileAndBuildTTSPayload(t *testing.T) {
+	// Defaults fall back to Magpie Aria en-US at 1.4x.
+	pDef := ActiveVoiceProfile(nil, VoiceStatus{}, false)
+	if pDef.Engine != "magpie" || pDef.Speaker != "Aria" || pDef.Language != "en-US" || pDef.Speed != 1.4 || pDef.PlaybackRate != 1.4 {
+		t.Fatalf("unexpected default profile: %+v", pDef)
+	}
+	magpiePayload := BuildTTSPayload("Hello", pDef)
+	if magpiePayload["engine"] != "magpie" || magpiePayload["language"] != "en-US" || magpiePayload["speed"] != 1.4 {
+		t.Fatalf("unexpected magpie payload: %+v", magpiePayload)
+	}
+
+	// Kokoro profile respects voice and speed bounds.
+	vsKokoro := &VoiceSettings{TTSEngine: "kokoro", KokoroVoice: "af_nova", KokoroSpeed: 1.25}
+	pKokoro := ActiveVoiceProfile(vsKokoro, VoiceStatus{}, false)
+	if pKokoro.Engine != "kokoro" || pKokoro.Speaker != "af_nova" || pKokoro.Speed != 1.25 || pKokoro.PlaybackRate != 1.0 {
+		t.Fatalf("unexpected kokoro profile: %+v", pKokoro)
+	}
+	kokoroPayload := BuildTTSPayload("Hi", pKokoro)
+	if kokoroPayload["speaker"] != "af_nova" || kokoroPayload["speed"] != 1.25 {
+		t.Fatalf("unexpected kokoro payload: %+v", kokoroPayload)
+	}
+
+	// Qwen3 profile supplies conversational instruct automatically when dialogMode is true.
+	vsQwen := &VoiceSettings{TTSEngine: "qwen3", TTSSpeaker: "Vivian", TTSLanguage: "English"}
+	pQwen := ActiveVoiceProfile(vsQwen, VoiceStatus{}, true)
+	if pQwen.Engine != "qwen3" || pQwen.Speaker != "Vivian" || pQwen.Instruct == "" {
+		t.Fatalf("unexpected qwen3 dialog profile: %+v", pQwen)
+	}
+	qwenPayload := BuildTTSPayload("Hey there", pQwen)
+	if qwenPayload["language"] != "English" || qwenPayload["instruct"] != pQwen.Instruct {
+		t.Fatalf("unexpected qwen3 payload: %+v", qwenPayload)
+	}
+}
+
+func TestVolumeMathPCM16AndWakeGatePause(t *testing.T) {
+	if ClampVolume(math.NaN()) != SpeechNormalVolume || ClampVolume(math.Inf(1)) != SpeechNormalVolume {
+		t.Fatal("non-finite volume should default to SpeechNormalVolume")
+	}
+	if ClampVolume(-0.5) != 0 || ClampVolume(1.5) != 1 || ClampVolume(0.4) != 0.4 {
+		t.Fatal("ClampVolume bounds failed")
+	}
+	if EaseOutVolume(1.0, 0.2, 0) != 1.0 || EaseOutVolume(1.0, 0.2, 1) != 0.2 {
+		t.Fatal("EaseOutVolume endpoints failed")
+	}
+	mid := EaseOutVolume(0.0, 1.0, 0.5) // 1 - 0.5^2 = 0.75
+	if math.Abs(mid-0.75) > 1e-9 {
+		t.Fatalf("EaseOutVolume(0,1,0.5) = %v, want 0.75", mid)
+	}
+
+	pcm := EncodeFloat32ToPCM16([]float32{-2.0, 0.0, 2.0})
+	if len(pcm) != 6 || int16(binary.LittleEndian.Uint16(pcm[0:2])) != -32768 || int16(binary.LittleEndian.Uint16(pcm[2:4])) != 0 || int16(binary.LittleEndian.Uint16(pcm[4:6])) != 32767 {
+		t.Fatalf("EncodeFloat32ToPCM16 clamping mismatch: %x", pcm)
+	}
+
+	gate := NewWakeGate(16000)
+	loud := make([]float32, WakeFrameSamples)
+	for i := range loud {
+		loud[i] = 0.5
+	}
+	gate.SetPaused(true)
+	if evs := gate.Process(loud); len(evs) != 0 {
+		t.Fatalf("paused WakeGate must emit no events, got %d", len(evs))
+	}
+	gate.SetPaused(false)
+	evs := gate.Process(loud)
+	if len(evs) < 2 || evs[0].Type != "gate_open" {
+		t.Fatalf("expected gate_open after unpausing WakeGate, got %+v", evs)
+	}
+}

@@ -1,6 +1,8 @@
 package pyhost
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,6 +81,116 @@ with open(%q, "w", encoding="utf-8") as f:
 	got := string(raw)
 	if !strings.HasPrefix(got, "math_calculate|") {
 		t.Fatalf("unexpected probe output: %q", got)
+	}
+
+	// Verify a second snippet executes cleanly on the same persistent CPython OS thread.
+	outFile2 := filepath.Join(t.TempDir(), "probe2.txt")
+	code2 := fmt.Sprintf(`
+import inkling_server.errors as errs
+with open(%q, "w", encoding="utf-8") as f:
+    f.write(errs.error_message(TimeoutError()))
+`, outFile2)
+	if err := RunSnippet(root, code2); err != nil {
+		t.Fatalf("second in-process Python snippet failed: %v", err)
+	}
+	raw2, err := os.ReadFile(outFile2)
+	if err != nil {
+		t.Fatalf("second probe output missing: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(string(raw2)), "timed out") {
+		t.Fatalf("unexpected second probe output: %q", string(raw2))
+	}
+}
+
+func TestParsePyvenvCfgAndFindPythonDLL(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "pyvenv.cfg")
+	cfgContent := "# comment\n\nHome = C:\\Python312\nVersion = 3.12.10\ninclude-system-site-packages = false\nmalformed_line\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kv, err := ParsePyvenvCfg(cfgPath)
+	if err != nil {
+		t.Fatalf("ParsePyvenvCfg failed: %v", err)
+	}
+	if kv["home"] != `C:\Python312` || kv["version"] != "3.12.10" || kv["include-system-site-packages"] != "false" {
+		t.Fatalf("unexpected parsed pyvenv.cfg: %+v", kv)
+	}
+	if _, err := ParsePyvenvCfg(filepath.Join(dir, "missing.cfg")); err == nil {
+		t.Fatal("expected error for missing pyvenv.cfg")
+	}
+
+	// FindPythonDLL prefers exact version match, then highest python3XX.dll excluding python3.dll.
+	home := t.TempDir()
+	for _, name := range []string{"python3.dll", "python311.dll", "python312.dll"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := FindPythonDLL(home, "3.11.9"); filepath.Base(got) != "python311.dll" {
+		t.Fatalf("expected version-hint match python311.dll, got %q", got)
+	}
+	if got := FindPythonDLL(home, ""); filepath.Base(got) != "python312.dll" {
+		t.Fatalf("expected fallback highest python312.dll, got %q", got)
+	}
+	if got := FindPythonDLL("", "3.12"); got != "" {
+		t.Fatalf("expected empty result for empty homeDir, got %q", got)
+	}
+}
+
+func TestDiscoverRuntimeFromEnvAndBuildLoaderScript(t *testing.T) {
+	baseHome := t.TempDir()
+	dllPath := filepath.Join(baseHome, "python312.dll")
+	if err := os.WriteFile(dllPath, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	venvDir := filepath.Join(t.TempDir(), ".venv")
+	if err := os.MkdirAll(venvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("home = %s\nversion = 3.12.10\n", baseHome)
+	if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("INKLING_VENV", venvDir)
+	rt, err := DiscoverRuntime("")
+	if err != nil {
+		t.Fatalf("DiscoverRuntime via INKLING_VENV failed: %v", err)
+	}
+	if rt.PythonDLL != dllPath || rt.VenvDir != venvDir || rt.Version != "3.12.10" {
+		t.Fatalf("unexpected RuntimeInfo: %+v", rt)
+	}
+
+	// Verify BuildLoaderScript encodes config cleanly for both embedded and isolated modes.
+	script, err := BuildLoaderScript(rt, `C:\app\InklingStudio.exe`, true, false)
+	if err != nil {
+		t.Fatalf("BuildLoaderScript(embedded) failed: %v", err)
+	}
+	if !strings.Contains(script, "_EmbeddedInklingFinder") || !strings.Contains(script, "INKLING_EMBEDDED_PYTHON") {
+		t.Fatal("loader script missing embedded finder hook")
+	}
+	isoScript, err := BuildLoaderScript(rt, `C:\app\InklingStudio.exe`, false, true)
+	if err != nil {
+		t.Fatalf("BuildLoaderScript(isolated) failed: %v", err)
+	}
+	// Extract the base64 JSON config embedded in b64decode("...") and verify isolated=true.
+	start := strings.Index(isoScript, `b64decode("`)
+	if start < 0 {
+		t.Fatal("missing b64decode payload in loader script")
+	}
+	rest := isoScript[start+len(`b64decode("`):]
+	end := strings.Index(rest, `"`)
+	rawCfg, err := base64.StdEncoding.DecodeString(rest[:end])
+	if err != nil {
+		t.Fatalf("decode loader config base64: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawCfg, &parsed); err != nil {
+		t.Fatalf("unmarshal loader config: %v", err)
+	}
+	if parsed["isolated"] != true || parsed["install_embedded"] != false || parsed["encoded_pkg"] != "" {
+		t.Fatalf("unexpected isolated loader config: %+v", parsed)
 	}
 }
 

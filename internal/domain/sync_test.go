@@ -78,3 +78,16 @@ func TestThreadsEqual(t *testing.T) {
 		t.Fatal("different thread slices should not be equal")
 	}
 }
+
+func TestNonEmptyThreads(t *testing.T) {
+	in := []Thread{
+		{ID: "draft", Title: "New conversation"},
+		{ID: "t1", Title: "Active", Messages: []ChatMessage{msg("m1", "user", "hello")}},
+		{ID: "draft2", Messages: []ChatMessage{}},
+		{ID: "t2", Title: "Second", Messages: []ChatMessage{msg("m2", "user", "world")}},
+	}
+	got := NonEmptyThreads(in)
+	if len(got) != 2 || got[0].ID != "t1" || got[1].ID != "t2" {
+		t.Fatalf("unexpected non-empty threads: %+v", got)
+	}
+}
