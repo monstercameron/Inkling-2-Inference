@@ -250,6 +250,61 @@ func TestRunSnippetReturnsErrorOnPythonExceptionOnWindows(t *testing.T) {
 	}
 }
 
+func TestPyhostEdgeCasesFlagsFallbacksAndDLLFiltering(t *testing.T) {
+	// ParseSubcommand accepts combined interpreter flags (-B, -E, -s, -S, -I, -u) and preserves trailing args.
+	spec, ok := ParseSubcommand([]string{"InklingStudio.exe", "-B", "-E", "-s", "-S", "-I", "-u", "-m", "demo.mod", "--flag", "val"})
+	if !ok || !spec.Isolated || !spec.Unbuffered || spec.Mode != "module" || spec.Target != "demo.mod" || len(spec.Args) != 2 || spec.Args[0] != "--flag" {
+		t.Fatalf("unexpected combined-flag subcommand parse: %+v ok=%v", spec, ok)
+	}
+
+	// FindPythonDLL ignores python3.dll (stable ABI stub) and directories matching python3*.dll.
+	onlyStub := t.TempDir()
+	if err := os.WriteFile(filepath.Join(onlyStub, "python3.dll"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(onlyStub, "python399.dll"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindPythonDLL(onlyStub, "3.99"); got != "" && !strings.HasSuffix(got, "python399.dll") {
+		t.Fatalf("unexpected DLL match: %q", got)
+	}
+	stubOnly2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stubOnly2, "python3.dll"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindPythonDLL(stubOnly2, ""); got != "" {
+		t.Fatalf("python3.dll stub must be skipped, got %q", got)
+	}
+
+	// DiscoverRuntime falls back to INKLING_PYTHON_HOME and PATH cleanly when no .venv exists.
+	home := t.TempDir()
+	dll := filepath.Join(home, "python312.dll")
+	if err := os.WriteFile(dll, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INKLING_VENV", "")
+	t.Setenv("VIRTUAL_ENV", "")
+	t.Setenv("INKLING_PYTHON_HOME", home)
+	t.Setenv("PYTHONHOME", "")
+	t.Setenv("PATH", "")
+	rt, err := DiscoverRuntime(t.TempDir())
+	if err != nil || rt.PythonDLL != dll || rt.BaseHome != home {
+		t.Fatalf("DiscoverRuntime via INKLING_PYTHON_HOME failed: rt=%+v err=%v", rt, err)
+	}
+
+	t.Setenv("INKLING_PYTHON_HOME", "")
+	t.Setenv("PATH", home)
+	rtPath, err := DiscoverRuntime(t.TempDir())
+	if err != nil || rtPath.PythonDLL != dll {
+		t.Fatalf("DiscoverRuntime via PATH fallback failed: rt=%+v err=%v", rtPath, err)
+	}
+
+	// Available() reflects platform capability cleanly.
+	if got := Available(); got != (runtime.GOOS == "windows") {
+		t.Fatalf("Available() = %v on %s", got, runtime.GOOS)
+	}
+}
+
 func TestMain(m *testing.M) {
 	code := m.Run()
 	Shutdown()

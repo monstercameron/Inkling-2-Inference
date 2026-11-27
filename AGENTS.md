@@ -61,5 +61,5 @@ go test -v -timeout 180s ./internal/e2e/...
 go run ./cmd/desktop --smoke-test
 
 # Python backend tests (good-path + negative/security suites)
-.\.venv\Scripts\python.exe -m unittest tests.test_api tests.test_voice tests.test_thinking_cues tests.test_extensions tests.test_tool_router tests.test_mcp tests.test_search tests.test_fs tests.test_memory tests.test_notes tests.test_math tests.test_prompt_stats tests.test_threads tests.test_applet_presets tests.test_applet_actions tests.test_diagnostics tests.test_core_modules tests.test_negative_paths tests.test_tool_protocol tests.test_service_concurrency
+.\.venv\Scripts\python.exe -m unittest tests.test_api tests.test_voice tests.test_thinking_cues tests.test_extensions tests.test_tool_router tests.test_mcp tests.test_search tests.test_fs tests.test_memory tests.test_notes tests.test_math tests.test_prompt_stats tests.test_threads tests.test_applet_presets tests.test_applet_actions tests.test_diagnostics tests.test_core_modules tests.test_negative_paths tests.test_edge_cases tests.test_tool_protocol tests.test_service_concurrency
 ```

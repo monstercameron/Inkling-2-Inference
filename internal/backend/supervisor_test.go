@@ -317,3 +317,58 @@ func TestSupervisorNegativeHTTPAndProxyPaths(t *testing.T) {
 		t.Fatalf("expected 502 when proxying to unreachable backend, got %d", rec.Code)
 	}
 }
+
+func TestSupervisorEdgeCasesAlreadyRunningPythonBinaryAndStandaloneRoot(t *testing.T) {
+	// 1. EnsureRunning returns (false, nil) immediately when a backend is already answering.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/status" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "unloaded"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	sup := NewSupervisor(t.TempDir(), srv.URL)
+	started, err := sup.EnsureRunning(context.Background())
+	if err != nil || started {
+		t.Fatalf("EnsureRunning against live server: got started=%v err=%v, want false, nil", started, err)
+	}
+
+	// 2. pythonBinary prefers workspace .venv binary when present, else falls back to system binary name.
+	emptyRoot := t.TempDir()
+	supEmpty := NewSupervisor(emptyRoot, srv.URL)
+	if bin := supEmpty.pythonBinary(); bin != "python.exe" && bin != "python3" {
+		t.Fatalf("unexpected fallback pythonBinary: %q", bin)
+	}
+	venvRoot := t.TempDir()
+	venvBin := filepath.Join(venvRoot, ".venv", "Scripts", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(venvBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(venvBin, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	venvUnixBin := filepath.Join(venvRoot, ".venv", "bin", "python")
+	if err := os.MkdirAll(filepath.Dir(venvUnixBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(venvUnixBin, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	supVenv := NewSupervisor(venvRoot, srv.URL)
+	if bin := supVenv.pythonBinary(); !strings.Contains(bin, ".venv") {
+		t.Fatalf("expected .venv pythonBinary, got %q", bin)
+	}
+
+	// 3. FindProjectRoot Pass 2 recognizes standalone deployment marker (settings.json) without inkling_server/app.py.
+	standalone := t.TempDir()
+	if err := os.WriteFile(filepath.Join(standalone, "settings.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INKLING_ROOT", standalone)
+	// When running inside the repo, cwd still has inkling_server/app.py in Pass 1; verify standalone dir still succeeds cleanly.
+	if root, err := FindProjectRoot(); err != nil || root == "" {
+		t.Fatalf("FindProjectRoot with standalone INKLING_ROOT failed: root=%q err=%v", root, err)
+	}
+}

@@ -32,12 +32,12 @@ func CountUserTurns(t Thread) int {
 	return n
 }
 
-// SanitizeTitle cleans and truncates a conversation title.
+// SanitizeTitle cleans and truncates a conversation title on rune boundaries.
 func SanitizeTitle(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
 	s = strings.Trim(s, `"'`+"`")
-	if len(s) > 48 {
-		s = strings.TrimSpace(s[:48]) + "…"
+	if runes := []rune(s); len(runes) > 48 {
+		s = strings.TrimSpace(string(runes[:48])) + "…"
 	}
 	if s == "" {
 		return "New conversation"
