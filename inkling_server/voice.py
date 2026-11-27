@@ -291,6 +291,7 @@ class VoiceManager:
 
         # TTS Engine 1: MagpieTTS (CUDA C++ via nemo-speech.exe)
         self._magpie_lock = asyncio.Lock()
+        self._magpie_synth_lock = asyncio.Lock()
         self._magpie_proc: subprocess.Popen[bytes] | None = None
         self._magpie_port: int | None = None
         self._magpie_state: str = "unloaded"
@@ -305,6 +306,7 @@ class VoiceManager:
 
         # TTS Engine 3: Qwen3-TTS (isolated Python worker subprocess)
         self._qwen_lock = asyncio.Lock()
+        self._qwen_synth_lock = asyncio.Lock()
         self._qwen_proc: subprocess.Popen[bytes] | None = None
         self._qwen_port: int | None = None
         self._qwen_model_loaded: str | None = None
@@ -939,22 +941,23 @@ class VoiceManager:
         chosen_lang = language if language in MAGPIE_LANGUAGES else cfg.magpie_language
         chosen_speed = max(0.5, min(2.0, float(speed if speed is not None else cfg.magpie_speed)))
         base_url = await self.ensure_magpie()
-        t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{base_url}/v1/audio/speech",
-                json={
-                    "model": "magpie",
-                    "input": spoken,
-                    "voice": chosen_voice,
-                    "language": chosen_lang,
-                    "response_format": "wav",
-                },
-            )
-        if resp.status_code != 200:
-            raise RuntimeError(f"MagpieTTS failed ({resp.status_code}): {resp.text[:300]}")
-        wav_bytes = resp.content
-        elapsed = round(time.perf_counter() - t0, 3)
+        async with self._magpie_synth_lock:
+            t0 = time.perf_counter()
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{base_url}/v1/audio/speech",
+                    json={
+                        "model": "magpie",
+                        "input": spoken,
+                        "voice": chosen_voice,
+                        "language": chosen_lang,
+                        "response_format": "wav",
+                    },
+                )
+            if resp.status_code != 200:
+                raise RuntimeError(f"MagpieTTS failed ({resp.status_code}): {resp.text[:300]}")
+            wav_bytes = resp.content
+            elapsed = round(time.perf_counter() - t0, 3)
         duration = ""
         try:
             info = sf.info(io.BytesIO(wav_bytes))
@@ -1009,17 +1012,18 @@ class VoiceManager:
         chosen_language = language if language in TTS_LANGUAGES else cfg.tts_language
         chosen_instruct = cfg.tts_instruct if instruct is None else instruct
         base_url = await self.ensure_qwen_tts()
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(
-                f"{base_url}/synthesize",
-                json={
-                    "text": spoken,
-                    "speaker": chosen_speaker,
-                    "language": chosen_language,
-                    "instruct": chosen_instruct,
-                    "max_new_tokens": max_new_tokens,
-                },
-            )
+        async with self._qwen_synth_lock:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                resp = await client.post(
+                    f"{base_url}/synthesize",
+                    json={
+                        "text": spoken,
+                        "speaker": chosen_speaker,
+                        "language": chosen_language,
+                        "instruct": chosen_instruct,
+                        "max_new_tokens": max_new_tokens,
+                    },
+                )
         if resp.status_code != 200:
             detail = resp.text[:300]
             try:

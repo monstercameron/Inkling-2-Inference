@@ -35,7 +35,12 @@ type speechQueueItem struct {
 	text     string
 	isFiller bool
 	profile  domain.VoiceProfile
-	blobCh   chan string
+}
+
+type readyAudioClip struct {
+	blobURL      string
+	isFiller     bool
+	playbackRate float64
 }
 
 type SpeechRun struct {
@@ -49,7 +54,8 @@ type SpeechRun struct {
 	profile      domain.VoiceProfile
 	audio        js.Value
 	tempURLs     []string
-	queue        chan speechQueueItem
+	synthCh      chan speechQueueItem
+	playCh       chan readyAudioClip
 	stopCh       chan struct{}
 	renderSec    float64
 	onMetrics    func(msgID string, renderSec float64, engine string)
@@ -298,7 +304,8 @@ func (vc *VoiceController) StartStreamingSpeech(msgID string, onMetrics func(str
 	sp := &SpeechRun{
 		msgID:     msgID,
 		profile:   prof,
-		queue:     make(chan speechQueueItem, 64),
+		synthCh:   make(chan speechQueueItem, 64),
+		playCh:    make(chan readyAudioClip, 64),
 		stopCh:    make(chan struct{}),
 		onMetrics: onMetrics,
 	}
@@ -310,6 +317,7 @@ func (vc *VoiceController) StartStreamingSpeech(msgID string, onMetrics func(str
 	vc.emitUI()
 	vc.mu.Unlock()
 
+	go vc.pumpSynthRun(sp)
 	go vc.pumpSpeechRun(sp)
 	return sp
 }
@@ -373,7 +381,7 @@ func (sp *SpeechRun) Feed(fullText string) {
 
 func (sp *SpeechRun) Finish(fullText string) {
 	sp.mu.Lock()
-	if sp.cancelled {
+	if sp.cancelled || sp.finishedIn {
 		sp.mu.Unlock()
 		return
 	}
@@ -385,7 +393,7 @@ func (sp *SpeechRun) Finish(fullText string) {
 	for _, s := range sents {
 		sp.enqueue(s, false)
 	}
-	close(sp.queue)
+	close(sp.synthCh)
 }
 
 func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
@@ -394,7 +402,7 @@ func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
 		return
 	}
 	sp.mu.Lock()
-	if sp.cancelled {
+	if sp.cancelled || (sp.finishedIn && isFiller) {
 		sp.mu.Unlock()
 		return
 	}
@@ -405,13 +413,53 @@ func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
 		text:     clean,
 		isFiller: isFiller,
 		profile:  prof,
-		blobCh:   make(chan string, 1),
 	}
-	// Synthesize concurrently while keeping strict playback order in sp.queue.
-	go func() {
-		defer close(item.blobCh)
-		payload := domain.BuildTTSPayload(item.text, item.profile)
-		raw, _ := json.Marshal(payload)
+	select {
+	case sp.synthCh <- item:
+	case <-sp.stopCh:
+	}
+}
+
+// pumpSynthRun synthesizes queued sentences strictly one at a time so single-stream
+// GPU TTS engines (MagpieTTS / Qwen3-TTS) never contend, while pipelining sentence N+1
+// during playback of sentence N.
+func (vc *VoiceController) pumpSynthRun(sp *SpeechRun) {
+	defer close(sp.playCh)
+	for item := range sp.synthCh {
+		sp.mu.Lock()
+		if sp.cancelled || (item.isFiller && sp.hasReal) {
+			sp.mu.Unlock()
+			continue
+		}
+		sp.mu.Unlock()
+
+		blobURL := vc.synthesizeSingleChunk(sp, item)
+		if blobURL == "" {
+			continue
+		}
+		select {
+		case sp.playCh <- readyAudioClip{
+			blobURL:      blobURL,
+			isFiller:     item.isFiller,
+			playbackRate: item.profile.PlaybackRate,
+		}:
+		case <-sp.stopCh:
+			return
+		}
+	}
+}
+
+func (vc *VoiceController) synthesizeSingleChunk(sp *SpeechRun, item speechQueueItem) string {
+	payload := domain.BuildTTSPayload(item.text, item.profile)
+	raw, _ := json.Marshal(payload)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		sp.mu.Lock()
+		cancelled := sp.cancelled || (item.isFiller && sp.hasReal)
+		sp.mu.Unlock()
+		if cancelled {
+			return ""
+		}
 		opts := js.Global().Get("Object").New()
 		opts.Set("method", "POST")
 		headers := js.Global().Get("Object").New()
@@ -421,17 +469,28 @@ func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
 
 		started := time.Now()
 		resp, err := awaitPromise(js.Global().Call("fetch", "/api/voice/tts", opts))
-		if err != nil || !resp.Get("ok").Bool() {
-			return
+		if err != nil {
+			continue
+		}
+		if !resp.Get("ok").Bool() {
+			if resp.Get("status").Int() == 503 && attempt == 0 {
+				select {
+				case <-time.After(300 * time.Millisecond):
+					continue
+				case <-sp.stopCh:
+					return ""
+				}
+			}
+			return ""
 		}
 		blob, err := awaitPromise(resp.Call("blob"))
 		if err != nil {
-			return
+			return ""
 		}
 		sp.mu.Lock()
 		if sp.cancelled {
 			sp.mu.Unlock()
-			return
+			return ""
 		}
 		if !item.isFiller {
 			sp.renderSec += time.Since(started).Seconds()
@@ -442,13 +501,9 @@ func (sp *SpeechRun) enqueue(chunk string, isFiller bool) {
 		url := js.Global().Get("URL").Call("createObjectURL", blob).String()
 		sp.tempURLs = append(sp.tempURLs, url)
 		sp.mu.Unlock()
-		item.blobCh <- url
-	}()
-
-	select {
-	case sp.queue <- item:
-	case <-sp.stopCh:
+		return url
 	}
+	return ""
 }
 
 func (vc *VoiceController) pumpSpeechRun(sp *SpeechRun) {
@@ -460,33 +515,14 @@ func (vc *VoiceController) pumpSpeechRun(sp *SpeechRun) {
 			vc.StopSpeech()
 		}
 	}()
-	for item := range sp.queue {
+	for clip := range sp.playCh {
 		sp.mu.Lock()
-		if sp.cancelled || (item.isFiller && sp.hasReal) {
+		if sp.cancelled || (clip.isFiller && sp.hasReal) {
 			sp.mu.Unlock()
 			continue
 		}
 		sp.mu.Unlock()
-
-		var blobURL string
-		select {
-		case u, ok := <-item.blobCh:
-			if !ok || u == "" {
-				continue
-			}
-			blobURL = u
-		case <-sp.stopCh:
-			return
-		}
-
-		sp.mu.Lock()
-		if sp.cancelled || (item.isFiller && sp.hasReal) {
-			sp.mu.Unlock()
-			continue
-		}
-		sp.mu.Unlock()
-
-		vc.playAudioClip(sp, blobURL, item.profile.PlaybackRate)
+		vc.playAudioClip(sp, clip.blobURL, clip.playbackRate)
 	}
 }
 
