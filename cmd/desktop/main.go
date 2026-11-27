@@ -16,8 +16,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
+	"strconv"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -25,6 +28,8 @@ import (
 
 	gwcassets "inkling-studio/gwc_assets"
 	"inkling-studio/internal/backend"
+	"inkling-studio/internal/diagnostics"
+	"inkling-studio/internal/pyhost"
 	"inkling-studio/internal/webhost"
 )
 
@@ -49,22 +54,24 @@ func loadTrayIcons() (iconPNG []byte, iconICO []byte) {
 }
 
 type smokeReport struct {
-	OK          bool   `json:"ok"`
-	Mode        string `json:"mode"`
-	TrayActive  bool   `json:"tray_active"`
-	LocalURL    string `json:"local_url"`
-	WasmBytes   int    `json:"wasm_bytes"`
-	IconBytes   int    `json:"icon_bytes"`
-	BackendUp   bool   `json:"backend_up"`
-	Error       string `json:"error,omitempty"`
+	OK                    bool   `json:"ok"`
+	Mode                  string `json:"mode"`
+	TrayActive            bool   `json:"tray_active"`
+	LocalURL              string `json:"local_url"`
+	WasmBytes             int    `json:"wasm_bytes"`
+	IconBytes             int    `json:"icon_bytes"`
+	EmbeddedPythonModules int    `json:"embedded_python_modules"`
+	BackendUp             bool   `json:"backend_up"`
+	Error                 string `json:"error,omitempty"`
 }
 
 func runSmokeTest(localURL string, sup *backend.Supervisor) int {
 	rep := smokeReport{
-		Mode:       "desktop",
-		TrayActive: true,
-		LocalURL:   localURL,
-		BackendUp:  sup.IsRunning(),
+		Mode:                  "desktop",
+		TrayActive:            true,
+		LocalURL:              localURL,
+		EmbeddedPythonModules: pyhost.EmbeddedFileCount(),
+		BackendUp:             sup.IsRunning(),
 	}
 	wasmData, err := fs.ReadFile(gwcassets.Dist, "dist/app.wasm")
 	if err != nil || len(wasmData) < 1024 {
@@ -114,15 +121,105 @@ func runSmokeTest(localURL string, sup *backend.Supervisor) int {
 }
 
 func main() {
+	if code, handled := pyhost.MaybeRunSubcommand(os.Args); handled {
+		os.Exit(code)
+	}
+	os.Exit(run())
+}
+
+func runHeadless(listenAddr string, sup *backend.Supervisor, noStartBackend bool) int {
+	if !noStartBackend {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		started, err := sup.EnsureRunning(ctx)
+		cancel()
+		if err != nil {
+			diagnostics.Emit("WARNING", "headless", "backend.unavailable", "Backend did not become ready. Check the supervisor startup events.", err)
+		} else if started {
+			if sup.IsEmbedded() {
+				diagnostics.Emit("INFO", "headless", "backend.started", "Started the embedded in-process Python inference backend.", nil)
+			} else {
+				diagnostics.Emit("INFO", "headless", "backend.started", "Started the inference backend.", nil)
+			}
+		} else {
+			diagnostics.Emit("INFO", "headless", "backend.reused", "Connected to the existing inference backend.", nil)
+		}
+	}
+
+	lanPort := 8298
+	if _, portStr, err := net.SplitHostPort(listenAddr); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil {
+			lanPort = p
+		}
+	}
+	srv := &http.Server{
+		Addr:    listenAddr,
+		Handler: webhost.NewHandler(sup, "web", false, lanPort),
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		sup.StopIfOwned(ctx)
+		pyhost.Shutdown()
+	}()
+
+	modeLabel := "external backend"
+	if sup.IsEmbedded() {
+		modeLabel = fmt.Sprintf("single-exe in-process Python, %d embedded modules", pyhost.EmbeddedFileCount())
+	}
+	fmt.Printf("Inkling Studio (Headless · %s) listening on http://127.0.0.1:%d\n", modeLabel, lanPort)
+	for _, ip := range backend.LANIPs() {
+		fmt.Printf("  LAN GWC Web:     http://%s:%d\n", ip, lanPort)
+		fmt.Printf("  LAN Classic/API: http://%s:8297\n", ip)
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		diagnostics.Failure("headless", "listen", err)
+		return 1
+	}
+	return 0
+}
+
+func run() int {
+	headless := flag.Bool("headless", false, "Run headless without desktop window or system tray (serves GWC web UI + embedded backend)")
 	trayOnly := flag.Bool("tray-only", false, "Start minimized in the Windows notification area tray")
-	lanAddr := flag.String("lan-addr", "0.0.0.0:8298", "Bind address for LAN-accessible GWC web server (empty for localhost-only ephemeral port)")
+	addr := flag.String("addr", "", "HTTP listen address (alias for -lan-addr, e.g. :8298 or 0.0.0.0:8298)")
+	lanAddr := flag.String("lan-addr", "0.0.0.0:8298", "Bind address for LAN-accessible GWC web server (empty for localhost-only ephemeral port in desktop mode)")
 	backendURL := flag.String("backend", backend.DefaultURL, "Local Inkling Studio FastAPI backend URL")
 	smoke := flag.Bool("smoke-test", false, "Verify embedded GoWebComponents desktop bundle and exit with JSON")
 	noStartBackend := flag.Bool("no-start-backend", false, "Do not auto-start the local Python inference server")
+	externalBackend := flag.Bool("external-backend", false, "Launch the Python backend as an external python.exe subprocess instead of hosting it in-process")
 	flag.Parse()
 
+	if *headless || *smoke {
+		attachParentConsoleIfNeeded()
+	}
+
+	effectiveAddr := *lanAddr
+	if *addr != "" {
+		effectiveAddr = *addr
+	}
+	if *headless && effectiveAddr == "" {
+		effectiveAddr = "0.0.0.0:8298"
+	}
+
 	root, _ := backend.FindProjectRoot()
+	component := "desktop"
+	if *headless {
+		component = "headless"
+	}
+	defer diagnostics.Start(root, component)()
 	sup := backend.NewSupervisor(root, *backendURL)
+	if *externalBackend {
+		sup.ExternalOnly = true
+	}
+
+	if *headless {
+		return runHeadless(effectiveAddr, sup, *noStartBackend)
+	}
 
 	// Listen on LAN (default 0.0.0.0:8298) when enabled, falling back cleanly to 127.0.0.1:0
 	// if another instance already holds port 8298. WebView2 loads http://127.0.0.1:<port>/
@@ -130,8 +227,8 @@ func main() {
 	var ln net.Listener
 	var err error
 	lanExposed := false
-	if !*smoke && *lanAddr != "" {
-		if l, lerr := net.Listen("tcp", *lanAddr); lerr == nil {
+	if !*smoke && effectiveAddr != "" {
+		if l, lerr := net.Listen("tcp", effectiveAddr); lerr == nil {
 			ln = l
 			lanExposed = true
 		}
@@ -139,8 +236,8 @@ func main() {
 	if ln == nil {
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "listen failed: %v\n", err)
-			os.Exit(1)
+			diagnostics.Failure("desktop", "listen", err)
+			return 1
 		}
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -153,7 +250,7 @@ func main() {
 		Handler: webhost.NewHandler(sup, "desktop", true, lanPort),
 	}
 	go func() {
-		_ = httpSrv.Serve(ln)
+		diagnostics.Failure("desktop", "serve", httpSrv.Serve(ln))
 	}()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -162,7 +259,7 @@ func main() {
 	}()
 
 	if *smoke {
-		os.Exit(runSmokeTest(localURL, sup))
+		return runSmokeTest(localURL, sup)
 	}
 
 	// Ensure the local Inkling Studio inference backend is running in the background.
@@ -170,7 +267,8 @@ func main() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
-			_, _ = sup.EnsureRunning(ctx)
+			_, err := sup.EnsureRunning(ctx)
+			diagnostics.Failure("desktop", "backend.start", err)
 		}()
 	}
 
@@ -259,30 +357,32 @@ func main() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
-			_, _ = sup.EnsureRunning(ctx)
-			_ = sup.LoadModel(ctx)
+			_, err := sup.EnsureRunning(ctx)
+			diagnostics.Failure("desktop", "backend.start", err)
+			diagnostics.Failure("desktop", "LoadModel", sup.LoadModel(ctx))
 		}()
 	})
 	menu.Add("Unload Model (Free VRAM)").OnClick(func(_ *application.Context) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_ = sup.UnloadModel(ctx)
+			diagnostics.Failure("desktop", "UnloadModel", sup.UnloadModel(ctx))
 		}()
 	})
 	menu.Add("Warm Voice (Nemotron ASR + MagpieTTS)").OnClick(func(_ *application.Context) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			_, _ = sup.EnsureRunning(ctx)
-			_ = sup.WarmVoice(ctx)
+			_, err := sup.EnsureRunning(ctx)
+			diagnostics.Failure("desktop", "backend.start", err)
+			diagnostics.Failure("desktop", "WarmVoice", sup.WarmVoice(ctx))
 		}()
 	})
 	menu.Add("Unload Voice Engines").OnClick(func(_ *application.Context) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			_ = sup.UnloadVoice(ctx)
+			diagnostics.Failure("desktop", "UnloadVoice", sup.UnloadVoice(ctx))
 		}()
 	})
 	menu.AddSeparator()
@@ -290,7 +390,7 @@ func main() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
-			_ = sup.Restart(ctx)
+			diagnostics.Failure("desktop", "Restart", sup.Restart(ctx))
 		}()
 	})
 	menu.Add("Quit Inkling Studio").OnClick(func(_ *application.Context) {
@@ -299,6 +399,7 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			sup.StopIfOwned(ctx)
+			pyhost.Shutdown()
 			tray.Destroy()
 			app.Quit()
 		}()
@@ -353,7 +454,8 @@ func main() {
 	}()
 
 	if err := app.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Inkling Studio desktop host failed: %v\n", err)
-		os.Exit(1)
+		diagnostics.Failure("desktop", "run", err)
+		return 1
 	}
+	return 0
 }

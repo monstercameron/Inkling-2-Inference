@@ -1,9 +1,10 @@
 // Build tool for Inkling Studio's GoWebComponents v8 Web & Windows Desktop project.
 //
 // Usage:
-//   go run ./tools/build               # builds WASM + web server + Windows desktop/tray exe
-//   go run ./tools/build -target web   # builds WASM + bin/inkling-web.exe
-//   go run ./tools/build -target desktop # builds WASM + bin/InklingStudio.exe
+//
+//	go run ./tools/build                # builds WASM + unified bin/InklingStudio.exe (GUI + --headless) + remote gateway
+//	go run ./tools/build -target studio # builds WASM + unified bin/InklingStudio.exe (GUI + --headless)
+//	go run ./tools/build -target remote # builds mobile WASM + bin/inkling-remote.exe
 package main
 
 import (
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"inkling-studio/internal/diagnostics"
 )
 
 func cleanEnv(base []string) []string {
@@ -71,13 +74,20 @@ func findWasmExecJS() (string, error) {
 }
 
 func main() {
-	target := flag.String("target", "all", "build target: all, web, or desktop")
+	target := flag.String("target", "all", "build target: all, studio (desktop+headless single exe), desktop, web, mobile (phone app only), or remote (phone app + gateway)")
 	flag.Parse()
 
 	root, err := os.Getwd()
 	if err != nil {
 		panic(err)
 	}
+	defer diagnostics.Start(root, "build")()
+	defer func() {
+		if failure := recover(); failure != nil {
+			diagnostics.Emit("ERROR", "build", "build.failed", "Compilation or asset packaging failed. Check the build output.", fmt.Errorf("%v", failure))
+			panic(failure)
+		}
+	}()
 	distDir := filepath.Join(root, "gwc_assets", "dist")
 	binDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
@@ -114,6 +124,18 @@ func main() {
 		panic(err)
 	}
 
+	// 2b. Inkling Remote phone app: the same runtime with the phone UI.
+	if *target == "all" || *target == "mobile" || *target == "remote" {
+		if err := copyFile(filepath.Join(root, "gwc_assets", "src", "mobile.css"), filepath.Join(distDir, "mobile.css")); err != nil {
+			panic(err)
+		}
+		fmt.Println("[1b] Building Inkling Remote phone app -> gwc_assets/dist/mobile.wasm")
+		if err := runGo(root, []string{"GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0"},
+			"build", "-trimpath", "-tags", "inkling_mobile", "-o", filepath.Join(distDir, "mobile.wasm"), "./frontend"); err != nil {
+			panic(err)
+		}
+	}
+
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -124,28 +146,29 @@ func main() {
 		"CGO_ENABLED=0",
 	}
 
-	// 3. Build standalone GWC Web server
-	if *target == "all" || *target == "web" {
-		webOut := filepath.Join(binDir, "inkling-web"+ext)
-		fmt.Printf("[2/3] Building GWC Web server -> %s\n", webOut)
-		if err := runGo(root, nativeEnv, "build", "-trimpath", "-o", webOut, "./cmd/web"); err != nil {
-			panic(err)
-		}
-	}
-
-	// 4. Build native Windows Desktop + Notification Area System Tray process
-	if *target == "all" || *target == "desktop" {
-		deskOut := filepath.Join(binDir, "InklingStudio"+ext)
-		fmt.Printf("[3/3] Building native Windows Desktop + System Tray app -> %s\n", deskOut)
+	// 3. Build unified single-exe InklingStudio (Desktop + System Tray + --headless server + embedded Python backend)
+	if *target == "all" || *target == "studio" || *target == "desktop" || *target == "web" {
+		studioOut := filepath.Join(binDir, "InklingStudio"+ext)
+		fmt.Printf("[2/2] Building unified InklingStudio (GUI + --headless + embedded Python) -> %s\n", studioOut)
 		args := []string{"build", "-trimpath"}
 		if runtime.GOOS == "windows" {
 			args = append(args, "-ldflags", "-H=windowsgui")
 		}
-		args = append(args, "-o", deskOut, "./cmd/desktop")
+		args = append(args, "-o", studioOut, "./cmd/desktop")
 		if err := runGo(root, nativeEnv, args...); err != nil {
 			panic(err)
 		}
 	}
 
+	// 5. Inkling Remote gateway (serves the phone app; optional VPS tunnel)
+	if *target == "all" || *target == "remote" {
+		remoteOut := filepath.Join(binDir, "inkling-remote"+ext)
+		fmt.Printf("[remote] Building Inkling Remote gateway -> %s\n", remoteOut)
+		if err := runGo(root, nativeEnv, "build", "-trimpath", "-o", remoteOut, "./remote"); err != nil {
+			panic(err)
+		}
+	}
+
+	diagnostics.Emit("INFO", "build", "build.completed", "Build completed.", nil)
 	fmt.Println("Build complete.")
 }

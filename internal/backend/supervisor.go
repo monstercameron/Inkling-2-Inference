@@ -18,9 +18,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"inkling-studio/internal/diagnostics"
+	"inkling-studio/internal/pyhost"
 )
 
 const (
@@ -126,18 +130,27 @@ type StatusSnapshot struct {
 	} `json:"search"`
 }
 
-// Supervisor manages the lifecycle of the local Inkling Studio Python server.
+// Supervisor manages the lifecycle of the local Inkling Studio Python server,
+// hosting it in-process inside this Go executable by default on Windows or falling
+// back to a managed subprocess when ExternalOnly is enabled.
 type Supervisor struct {
-	BaseURL     string
-	ProjectRoot string
+	BaseURL      string
+	ProjectRoot  string
+	ExternalOnly bool
 
-	mu    sync.Mutex
-	cmd   *exec.Cmd
-	owned bool
-	http  *http.Client
+	mu       sync.Mutex
+	exited   <-chan struct{}
+	control  io.WriteCloser
+	cmd      *exec.Cmd
+	embedded *pyhost.ServerHandle
+	owned    bool
+	http     *http.Client
 }
 
-// FindProjectRoot locates the Inkling Studio directory containing inkling_server/app.py.
+// FindProjectRoot locates the Inkling Studio workspace directory. When Python
+// sources are embedded inside the executable, loose inkling_server/app.py files
+// are optional—markers such as settings.json, assets/inkling-2-mini, engines/,
+// or .venv/pyvenv.cfg also identify the workspace root cleanly.
 func FindProjectRoot() (string, error) {
 	candidates := []string{}
 	if envRoot := strings.TrimSpace(os.Getenv("INKLING_ROOT")); envRoot != "" {
@@ -150,6 +163,7 @@ func FindProjectRoot() (string, error) {
 	if cwd, err := os.Getwd(); err == nil {
 		candidates = append(candidates, cwd, filepath.Dir(cwd), filepath.Dir(filepath.Dir(cwd)))
 	}
+	var unique []string
 	seen := map[string]struct{}{}
 	for _, c := range candidates {
 		abs, err := filepath.Abs(c)
@@ -160,11 +174,31 @@ func FindProjectRoot() (string, error) {
 			continue
 		}
 		seen[abs] = struct{}{}
+		unique = append(unique, abs)
+	}
+	// Pass 1: Classic dev workspace with inkling_server/app.py on disk.
+	for _, abs := range unique {
 		if info, err := os.Stat(filepath.Join(abs, "inkling_server", "app.py")); err == nil && !info.IsDir() {
 			return abs, nil
 		}
 	}
-	return "", errors.New("could not locate Inkling Studio project root (inkling_server/app.py)")
+	// Pass 2: Standalone single-exe deployment with runtime/data markers (no .py files required on disk).
+	for _, abs := range unique {
+		for _, marker := range []string{
+			filepath.Join(".venv", "pyvenv.cfg"),
+			filepath.Join("assets", "inkling-2-mini", "config.json"),
+			"settings.json",
+			"engines",
+		} {
+			if _, err := os.Stat(filepath.Join(abs, marker)); err == nil {
+				return abs, nil
+			}
+		}
+	}
+	if pyhost.Available() && len(unique) > 0 {
+		return unique[0], nil
+	}
+	return "", errors.New("could not locate Inkling Studio project root")
 }
 
 func newLowLatencyTransport(disableCompression bool) *http.Transport {
@@ -188,13 +222,21 @@ func NewSupervisor(projectRoot, baseURL string) *Supervisor {
 		baseURL = DefaultURL
 	}
 	return &Supervisor{
-		BaseURL:     strings.TrimRight(baseURL, "/"),
-		ProjectRoot: projectRoot,
+		BaseURL:      strings.TrimRight(baseURL, "/"),
+		ProjectRoot:  projectRoot,
+		ExternalOnly: strings.TrimSpace(os.Getenv("INKLING_EXTERNAL_BACKEND")) == "1",
 		http: &http.Client{
 			Timeout:   4 * time.Second,
 			Transport: newLowLatencyTransport(false),
 		},
 	}
+}
+
+// IsEmbedded reports whether this Supervisor is currently hosting the Python backend in-process.
+func (s *Supervisor) IsEmbedded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.embedded != nil
 }
 
 func (s *Supervisor) pythonBinary() string {
@@ -228,7 +270,7 @@ func (s *Supervisor) IsRunning() bool {
 	}
 }
 
-// EnsureRunning reuses a live server or launches uvicorn silently in the background.
+// EnsureRunning reuses a live server or launches the managed backend in the background.
 func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 	if s.IsRunning() {
 		return false, nil
@@ -249,14 +291,8 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return false, fmt.Errorf("create logs dir: %w", err)
 	}
-	logFile, err := os.OpenFile(filepath.Join(logDir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return false, fmt.Errorf("open server.log: %w", err)
-	}
-
 	u, err := url.Parse(s.BaseURL)
 	if err != nil {
-		logFile.Close()
 		return false, fmt.Errorf("invalid backend url: %w", err)
 	}
 	bindHost := DefaultBindHost
@@ -267,29 +303,99 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 	if port == "" {
 		port = fmt.Sprintf("%d", DefaultPort)
 	}
+	portInt, err := strconv.Atoi(port)
+	if err != nil || portInt <= 0 {
+		portInt = DefaultPort
+	}
+	logPath := filepath.Join(logDir, "server.log")
+
+	// Default on Windows: host the embedded inkling_server Python code IN-PROCESS
+	// inside this single Go executable via CPython DLL (zero external python.exe).
+	if !s.ExternalOnly && pyhost.Available() {
+		handle, perr := pyhost.StartServer(pyhost.ServerConfig{
+			ProjectRoot: s.ProjectRoot,
+			Host:        bindHost,
+			Port:        portInt,
+			LogPath:     logPath,
+		})
+		if perr == nil {
+			s.embedded = handle
+			s.owned = true
+			exited := make(chan struct{})
+			s.exited = exited
+			go func(h *pyhost.ServerHandle) {
+				<-h.Done()
+				close(exited)
+				s.mu.Lock()
+				if s.embedded == h {
+					s.embedded = nil
+					s.owned = false
+				}
+				s.mu.Unlock()
+			}(handle)
+
+			deadline := time.Now().Add(35 * time.Second)
+			for time.Now().Before(deadline) {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				if s.IsRunning() {
+					return true, nil
+				}
+				select {
+				case <-exited:
+					return false, fmt.Errorf("embedded inkling server exited during startup; check %s", logPath)
+				default:
+				}
+				select {
+				case <-ctx.Done():
+					return false, ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			return false, fmt.Errorf("embedded inkling server did not become ready within 35s; check %s", logPath)
+		}
+		diagnostics.Emit("WARNING", "supervisor", "embedded.fallback", "Could not start in-process Python host; falling back to external Python subprocess.", perr)
+	}
+
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false, fmt.Errorf("open server.log: %w", err)
+	}
 
 	cmd := exec.Command(
 		s.pythonBinary(),
-		"-m", "uvicorn", "inkling_server.app:app",
+		"-m", "inkling_server.managed",
 		"--host", bindHost,
 		"--port", port,
-		"--no-access-log",
+		"--watch-stdin",
 	)
 	cmd.Dir = s.ProjectRoot
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	configureDetachedProcess(cmd)
 
+	control, err := cmd.StdinPipe()
+	if err != nil {
+		logFile.Close()
+		return false, fmt.Errorf("open backend control pipe: %w", err)
+	}
 	if err := cmd.Start(); err != nil {
+		control.Close()
 		logFile.Close()
 		return false, fmt.Errorf("start inkling server: %w", err)
 	}
+	s.control = control
 	s.cmd = cmd
 	s.owned = true
 
 	// Reap the process asynchronously when it exits so we never leave zombies.
+	exited := make(chan struct{})
+	s.exited = exited
 	go func(c *exec.Cmd, f *os.File) {
 		_ = c.Wait()
+		close(exited)
+		_ = control.Close()
 		_ = f.Close()
 		s.mu.Lock()
 		if s.cmd == c {
@@ -307,10 +413,16 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 		if s.IsRunning() {
 			return true, nil
 		}
-		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
+		select {
+		case <-exited:
 			return false, fmt.Errorf("inkling server exited during startup; check %s", filepath.Join(logDir, "server.log"))
+		default:
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return false, fmt.Errorf("inkling server did not become ready within 35s; check %s", filepath.Join(logDir, "server.log"))
 }
@@ -389,28 +501,83 @@ func (s *Supervisor) UnloadVoice(ctx context.Context) error {
 	return s.postJSON(ctx, "/api/voice/unload", map[string]any{"target": "all"}, 30*time.Second)
 }
 
-// StopIfOwned cleanly unloads and stops the uvicorn server if this process started it.
+// StopIfOwned stops the owned in-process Python host or closes the external
+// manager pipe so FastAPI runs its graceful shutdown hooks.
 func (s *Supervisor) StopIfOwned(ctx context.Context) {
 	s.mu.Lock()
 	owned := s.owned
+	embedded := s.embedded
 	cmd := s.cmd
+	control := s.control
+	exited := s.exited
 	s.mu.Unlock()
-	if !owned || cmd == nil || cmd.Process == nil {
+	if !owned {
 		return
 	}
-	unloadCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	_ = s.UnloadModel(unloadCtx)
-	_ = s.UnloadVoice(unloadCtx)
-	cancel()
-	_ = cmd.Process.Kill()
+	if embedded != nil {
+		_ = embedded.Stop(ctx)
+		return
+	}
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = control.Close()
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
 }
 
-// Restart stops an owned server (if any) and starts a fresh backend instance.
+// Restart restarts the owned embedded in-process backend or uses local
+// maintenance recovery for an external managed worker.
 func (s *Supervisor) Restart(ctx context.Context) error {
-	s.StopIfOwned(ctx)
-	time.Sleep(400 * time.Millisecond)
-	_, err := s.EnsureRunning(ctx)
-	return err
+	if s.IsEmbedded() {
+		stopCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		s.StopIfOwned(stopCtx)
+		cancel()
+		_, err := s.EnsureRunning(ctx)
+		return err
+	}
+	target, err := url.Parse(s.BaseURL)
+	if err != nil {
+		return err
+	}
+	host := target.Hostname()
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return errors.New("backend recovery requires a local managed service")
+	}
+	port := target.Port()
+	if port == "" {
+		port = fmt.Sprint(DefaultPort)
+	}
+	run := func(args ...string) ([]byte, error) {
+		command := exec.CommandContext(ctx, s.pythonBinary(), append([]string{"-m", "inkling_server.maintenance"}, args...)...)
+		command.Dir = s.ProjectRoot
+		configureDetachedProcess(command)
+		return command.CombinedOutput()
+	}
+	data, err := run("status", "--port", port)
+	if err != nil {
+		return fmt.Errorf("inspect backend manager: %w", err)
+	}
+	var status struct {
+		Managed bool `json:"managed"`
+	}
+	if err := json.Unmarshal(data, &status); err != nil {
+		return fmt.Errorf("read backend manager status: %w", err)
+	}
+	if !status.Managed {
+		if s.IsRunning() {
+			return errors.New("this backend is unmanaged; relaunch it through Studio to enable recovery")
+		}
+		_, err := s.EnsureRunning(ctx)
+		return err
+	}
+	data, err = run("recover", "--port", port, "--wait")
+	if err != nil {
+		return fmt.Errorf("backend recovery failed: %w: %s", err, strings.TrimSpace(string(data)))
+	}
+	return nil
 }
 
 // ProxyHandler returns an HTTP reverse proxy targeting the local Inkling Studio server.
@@ -424,6 +591,13 @@ func (s *Supervisor) ProxyHandler() http.Handler {
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.Transport = newLowLatencyTransport(true)
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if r.Context().Err() != nil {
+			return
+		}
+		diagnostics.RequestFailure("webhost", "proxy.failed", "The host could not reach the inference backend. Check service status.", r, err)
+		http.Error(w, "The inference backend is unavailable. Check service status and retry.", http.StatusBadGateway)
+	}
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)

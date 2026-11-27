@@ -7,7 +7,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -17,27 +16,45 @@ import (
 	"time"
 
 	"inkling-studio/internal/backend"
+	"inkling-studio/internal/diagnostics"
+	"inkling-studio/internal/pyhost"
 	"inkling-studio/internal/webhost"
 )
 
 func main() {
+	if code, handled := pyhost.MaybeRunSubcommand(os.Args); handled {
+		os.Exit(code)
+	}
+	os.Exit(run())
+}
+
+func run() int {
 	addr := flag.String("addr", "0.0.0.0:8298", "HTTP listen address for the GWC web server (0.0.0.0 serves on LAN)")
 	backendURL := flag.String("backend", backend.DefaultURL, "Local Inkling Studio FastAPI backend URL")
 	noStartBackend := flag.Bool("no-start-backend", false, "Do not auto-start the Python inference server")
+	externalBackend := flag.Bool("external-backend", false, "Launch the Python backend as an external python.exe subprocess instead of hosting it in-process")
 	flag.Parse()
 
 	root, _ := backend.FindProjectRoot()
+	defer diagnostics.Start(root, "web")()
 	sup := backend.NewSupervisor(root, *backendURL)
+	if *externalBackend {
+		sup.ExternalOnly = true
+	}
 	if !*noStartBackend {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		started, err := sup.EnsureRunning(ctx)
 		cancel()
 		if err != nil {
-			log.Printf("warning: backend not ready yet: %v", err)
+			diagnostics.Emit("WARNING", "web", "backend.unavailable", "Backend did not become ready. Check the supervisor startup events.", err)
 		} else if started {
-			log.Printf("started Inkling Studio backend at %s", sup.BaseURL)
+			if sup.IsEmbedded() {
+				diagnostics.Emit("INFO", "web", "backend.started", "Started the embedded in-process Python inference backend.", nil)
+			} else {
+				diagnostics.Emit("INFO", "web", "backend.started", "Started the inference backend.", nil)
+			}
 		} else {
-			log.Printf("reusing running Inkling Studio backend at %s", sup.BaseURL)
+			diagnostics.Emit("INFO", "web", "backend.reused", "Connected to the existing inference backend.", nil)
 		}
 	}
 
@@ -60,14 +77,21 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		sup.StopIfOwned(ctx)
+		pyhost.Shutdown()
 	}()
 
-	fmt.Printf("Inkling Studio (GoWebComponents v8 Web) listening on http://127.0.0.1:%d\n", lanPort)
+	modeLabel := "external backend"
+	if sup.IsEmbedded() {
+		modeLabel = fmt.Sprintf("single-exe in-process Python, %d embedded modules", pyhost.EmbeddedFileCount())
+	}
+	fmt.Printf("Inkling Studio (GoWebComponents v8 Web · %s) listening on http://127.0.0.1:%d\n", modeLabel, lanPort)
 	for _, ip := range backend.LANIPs() {
 		fmt.Printf("  LAN GWC Web:     http://%s:%d\n", ip, lanPort)
 		fmt.Printf("  LAN Classic/API: http://%s:8297\n", ip)
 	}
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("web server error: %v", err)
+		diagnostics.Failure("web", "listen", err)
+		return 1
 	}
+	return 0
 }
