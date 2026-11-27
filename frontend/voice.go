@@ -994,10 +994,6 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 		vc.onPromptSet(d.combinedText())
 	}
 
-	ws := js.Global().Get("WebSocket").New(buildWSURL("/api/voice/stt/realtime"))
-	ws.Set("binaryType", "arraybuffer")
-	d.socket = ws
-
 	acCtor := js.Global().Get("AudioContext")
 	if acCtor.IsUndefined() {
 		acCtor = js.Global().Get("webkitAudioContext")
@@ -1005,7 +1001,19 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 	audioCtx := acCtor.New()
 	d.audioCtx = audioCtx
 	_, _ = awaitPromise(audioCtx.Call("resume"))
+	if d.cancelled {
+		return
+	}
 	sr := int(audioCtx.Get("sampleRate").Float())
+	if sr <= 0 {
+		sr = 48000
+	}
+
+	// Open WebSocket and attach all event listeners synchronously (no awaits in between)
+	// so the immediate "session.created" handshake frame is never missed.
+	ws := js.Global().Get("WebSocket").New(buildWSURL("/api/voice/stt/realtime"))
+	ws.Set("binaryType", "arraybuffer")
+	d.socket = ws
 
 	readyCh := make(chan error, 1)
 	d.onMsgCb = js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -1109,7 +1117,7 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 			}
 			return
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(60 * time.Second):
 		vc.CancelDictation(true)
 		if vc.onError != nil {
 			vc.onError("Local Nemotron ASR did not become ready in time.")

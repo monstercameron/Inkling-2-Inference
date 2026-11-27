@@ -20,6 +20,7 @@ type ChatCallbacks struct {
 	OnThreadUpdate func(thread domain.Thread)
 	OnBrowserOpen  func(state domain.BrowserState)
 	OnVoiceChanged func()
+	OnStatusSync   func()
 	OnMemorySync   func()
 	OnNotify       func(title, msg string)
 	OnError        func(err string)
@@ -64,7 +65,7 @@ func (cr *ChatRunner) Run(
 	vc *VoiceController,
 	cb ChatCallbacks,
 ) {
-	if cr.IsRunning(thread.ID) || st.State != "loaded" {
+	if cr.IsRunning(thread.ID) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,6 +85,52 @@ func (cr *ChatRunner) Run(
 		thread.Messages = append(thread.Messages, respMsg)
 		thread.UpdatedAt = time.Now().UnixMilli()
 		cb.OnThreadUpdate(thread)
+
+		// Auto-load Inkling 2 Mini on GPU transparently if unloaded or still loading.
+		if st.State != "loaded" {
+			if st.State != "loading" {
+				go func() {
+					_ = httpJSON(http.MethodPost, "/api/model/load", map[string]any{}, nil)
+					if cb.OnStatusSync != nil {
+						cb.OnStatusSync()
+					}
+				}()
+			}
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				var latest domain.StudioStatus
+				if err := httpJSON(http.MethodGet, "/api/status", nil, &latest); err == nil {
+					st = latest
+					if latest.State == "loaded" {
+						if cb.OnStatusSync != nil {
+							cb.OnStatusSync()
+						}
+						break
+					}
+					if latest.State == "error" {
+						msg := "Model failed to load."
+						if latest.Error != nil && *latest.Error != "" {
+							msg = *latest.Error
+						}
+						cur := &thread.Messages[len(thread.Messages)-1]
+						cur.Content = msg
+						cur.Error = true
+						cb.OnThreadUpdate(thread)
+						if cb.OnError != nil {
+							cb.OnError(msg)
+						}
+						return
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(450 * time.Millisecond):
+				}
+			}
+		}
 
 		var speech *SpeechRun
 		wantVoice := (opts.AutoSpeak || opts.DialogMode) && st.Voice.TTS.Available && vc != nil

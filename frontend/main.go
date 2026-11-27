@@ -62,6 +62,7 @@ func App() ui.Node {
 	busyAction := ui.UseState("")
 	errMsg := ui.UseState("")
 	toasts := ui.UseState([]domain.ToastNotification(nil))
+	autoLoadRequested := ui.UseState(false)
 
 	// Composer & feature toggles
 	promptText := ui.UseState("")
@@ -209,11 +210,23 @@ func App() ui.Node {
 		}()
 	}
 
+	maybeAutoLoadOnInput := func() {
+		st := status.Get()
+		if st.State == "unloaded" && !autoLoadRequested.Get() {
+			autoLoadRequested.Set(true)
+			go func() {
+				if err := httpJSON(http.MethodPost, "/api/model/load", map[string]any{}, nil); err != nil {
+					autoLoadRequested.Set(false)
+				}
+				refreshStatus()
+			}()
+		}
+	}
+
 	startTurnForThread := func(t domain.Thread) {
 		st := status.Get()
-		if st.State != "loaded" {
-			errMsg.Set("Load Inkling 2 Mini first before sending a message.")
-			return
+		if st.State == "unloaded" {
+			autoLoadRequested.Set(true)
 		}
 		sharedRunner.Run(t, st, composerOpts.Get(), memorySummary.Get(), browserState.Get(), sharedVoice, ChatCallbacks{
 			OnThreadUpdate: upsertThread,
@@ -224,6 +237,7 @@ func App() ui.Node {
 				browserShotRev.Set(browserShotRev.Get() + 1)
 			},
 			OnVoiceChanged: refreshStatus,
+			OnStatusSync:   refreshStatus,
 			OnMemorySync:   loadMemories,
 			OnNotify:       addToast,
 			OnError:        func(msg string) { errMsg.Set(msg) },
@@ -239,20 +253,12 @@ func App() ui.Node {
 		if rawPrompt == "" && len(atts) == 0 {
 			return
 		}
-		st := status.Get()
-		if st.State != "loaded" {
-			errMsg.Set("Model is not loaded yet — click Load Model first.")
-			return
-		}
 		active := findCurrentThread()
 		if cutOffFirst {
 			sharedVoice.StopSpeech()
 			sharedRunner.Abort(active.ID)
 		} else if sharedRunner.IsRunning(active.ID) {
 			return
-		}
-		if sharedVoice.IsSpeakingMsg("") {
-			sharedVoice.StopSpeech()
 		}
 		sharedVoice.StopSpeech()
 
@@ -409,8 +415,14 @@ func App() ui.Node {
 		}()
 	}
 
-	onLoadModel := func() { doAction("Loading model…", http.MethodPost, "/api/model/load", map[string]any{}) }
-	onUnloadModel := func() { doAction("Unloading model…", http.MethodPost, "/api/model/unload", map[string]any{}) }
+	onLoadModel := func() {
+		autoLoadRequested.Set(true)
+		doAction("Loading model…", http.MethodPost, "/api/model/load", map[string]any{})
+	}
+	onUnloadModel := func() {
+		autoLoadRequested.Set(false)
+		doAction("Unloading model…", http.MethodPost, "/api/model/unload", map[string]any{})
+	}
 	onWarmSTT := func() { doAction("Warming STT…", http.MethodPost, "/api/voice/stt/load", map[string]any{}) }
 	onWarmTTS := func() {
 		eng := status.Get().Voice.TTS.Engine
@@ -915,7 +927,14 @@ func App() ui.Node {
 						Rows(2),
 						Placeholder("Message Inkling… (Enter to send, Shift+Enter newline, ↑ history, Ctrl+V paste images)"),
 						Value(promptText.Get()),
-						OnInput(func(e ui.Event) { promptText.Set(e.GetValue()); historyIdx.Set(-1) }),
+						OnInput(func(e ui.Event) {
+							val := e.GetValue()
+							promptText.Set(val)
+							historyIdx.Set(-1)
+							if strings.TrimSpace(val) != "" {
+								maybeAutoLoadOnInput()
+							}
+						}),
 						OnKeyDown(func(e ui.Event) {
 							k := e.GetKey()
 							if k == "Enter" {
@@ -1012,7 +1031,7 @@ func App() ui.Node {
 							ClassStr("composer-actions"),
 							If(st.Voice.STT.Available, Button(ClassStr(micBtnCls), Type("button"), Title("Speak to Inkling (local Nemotron ASR)"), OnClick(func() { sharedVoice.ToggleDictation(promptText.Get()) }), "🎙")),
 							If(threadRunning, Button(ClassStr("btn danger"), Type("button"), OnClick(func() { sharedRunner.Abort(activeThread.ID); sharedVoice.StopSpeech() }), "Stop")),
-							Button(ClassStr("send-btn"), Type("button"), Disabled(threadRunning || st.State != "loaded"), OnClick(func() { submitPrompt("", false) }), "↑"),
+							Button(ClassStr("send-btn"), Type("button"), Disabled(threadRunning), OnClick(func() { submitPrompt("", false) }), "↑"),
 						),
 					),
 				),
