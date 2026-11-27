@@ -9,11 +9,13 @@ extracting readable page text.
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
 import ipaddress
 import os
 import re
 import socket
+import threading
 import time
 from html.parser import HTMLParser
 from typing import Any, Callable
@@ -96,6 +98,7 @@ SEARCH_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+@functools.lru_cache(maxsize=1)
 def _ddgs_installed() -> bool:
     return importlib.util.find_spec("ddgs") is not None
 
@@ -214,6 +217,31 @@ def extract_readable_html(raw_html: str) -> tuple[str, str]:
 class SearchManager:
     def __init__(self, settings_getter: Callable[[], SearchSettings]) -> None:
         self._get_settings = settings_getter
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+
+    def _client(self) -> httpx.Client:
+        client = self._http_client
+        if client is not None and not client.is_closed:
+            return client
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(
+                    timeout=20.0,
+                    follow_redirects=False,
+                    headers={"User-Agent": USER_AGENT},
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+                )
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            client, self._http_client = self._http_client, None
+        if client is not None and not client.is_closed:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def status(self) -> dict[str, Any]:
         cfg = self._get_settings()
@@ -279,19 +307,18 @@ class SearchManager:
     def _search_tavily(self, query: str, *, max_results: int, topic: str, api_key: str) -> list[dict[str, Any]]:
         if not api_key:
             raise ValueError("Tavily API key is not configured (set it in Settings → Web Search or TAVILY_API_KEY).")
-        with httpx.Client(timeout=20.0) as client:
-            resp = client.post(
-                "https://api.tavily.com/search",
-                json={
-                    "api_key": api_key,
-                    "query": query,
-                    "max_results": max_results,
-                    "topic": "news" if topic == "news" else "general",
-                    "include_answer": False,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._client().post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": api_key,
+                "query": query,
+                "max_results": max_results,
+                "topic": "news" if topic == "news" else "general",
+                "include_answer": False,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
         return [
             {
                 "title": str(item.get("title") or "").strip(),
@@ -305,14 +332,13 @@ class SearchManager:
         if not api_key:
             raise ValueError("Brave Search API key is not configured (set it in Settings → Web Search or BRAVE_API_KEY).")
         brave_safe = "strict" if safesearch == "on" else safesearch
-        with httpx.Client(timeout=20.0) as client:
-            resp = client.get(
-                "https://api.search.brave.com/res/v1/web/search",
-                params={"q": query, "count": max_results, "safesearch": brave_safe},
-                headers={"Accept": "application/json", "X-Subscription-Token": api_key},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._client().get(
+            "https://api.search.brave.com/res/v1/web/search",
+            params={"q": query, "count": max_results, "safesearch": brave_safe},
+            headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         return [
             {
                 "title": str(item.get("title") or "").strip(),
@@ -329,10 +355,9 @@ class SearchManager:
         params: dict[str, Any] = {"q": query, "format": "json"}
         if topic == "news":
             params["categories"] = "news"
-        with httpx.Client(timeout=20.0) as client:
-            resp = client.get(f"{url}/search", params=params, headers={"User-Agent": USER_AGENT})
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._client().get(f"{url}/search", params=params)
+        resp.raise_for_status()
+        data = resp.json()
         return [
             {
                 "title": str(item.get("title") or "").strip(),
@@ -396,38 +421,38 @@ class SearchManager:
         current_url = validate_public_web_url(url)
         t0 = time.perf_counter()
 
-        with httpx.Client(timeout=20.0, follow_redirects=False, headers={"User-Agent": USER_AGENT}) as client:
-            for _ in range(MAX_REDIRECTS + 1):
-                validate_public_web_url(current_url)
-                with client.stream("GET", current_url) as resp:
-                    if resp.is_redirect and "location" in resp.headers:
-                        current_url = urljoin(current_url, resp.headers["location"])
-                        continue
-                    resp.raise_for_status()
-                    content_type = resp.headers.get("content-type", "")
-                    buf = bytearray()
-                    for chunk in resp.iter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > MAX_FETCH_BYTES:
-                            break
-                    raw_text = buf.decode(resp.encoding or "utf-8", errors="replace")
-                    if "html" in content_type.lower() or "<html" in raw_text[:400].lower():
-                        title, text = extract_readable_html(raw_text)
-                    else:
-                        title = ""
-                        text = raw_text.strip()
-                    truncated = len(text) > limit
-                    return {
-                        "ok": True,
-                        "url": url,
-                        "final_url": str(resp.url),
-                        "status": resp.status_code,
-                        "content_type": content_type,
-                        "title": title,
-                        "text": text[:limit],
-                        "truncated": truncated,
-                        "elapsed_seconds": round(time.perf_counter() - t0, 2),
-                    }
+        client = self._client()
+        for _ in range(MAX_REDIRECTS + 1):
+            validate_public_web_url(current_url)
+            with client.stream("GET", current_url) as resp:
+                if resp.is_redirect and "location" in resp.headers:
+                    current_url = urljoin(current_url, resp.headers["location"])
+                    continue
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "")
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_FETCH_BYTES:
+                        break
+                raw_text = buf.decode(resp.encoding or "utf-8", errors="replace")
+                if "html" in content_type.lower() or "<html" in raw_text[:400].lower():
+                    title, text = extract_readable_html(raw_text)
+                else:
+                    title = ""
+                    text = raw_text.strip()
+                truncated = len(text) > limit
+                return {
+                    "ok": True,
+                    "url": url,
+                    "final_url": str(resp.url),
+                    "status": resp.status_code,
+                    "content_type": content_type,
+                    "title": title,
+                    "text": text[:limit],
+                    "truncated": truncated,
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                }
         raise ValueError("Web fetch exceeded the maximum number of redirects.")
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:

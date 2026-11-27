@@ -267,7 +267,8 @@ class BrowserSession:
         except Exception:
             pass
         try:
-            self.page.wait_for_load_state("networkidle", timeout=timeout_ms)
+            # Cap networkidle wait so SPAs with persistent analytics/WebSockets do not stall every action for 1.8s.
+            self.page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 600))
         except Exception:
             pass
         self._adopt_pending_page()

@@ -16,6 +16,7 @@ import io
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -304,6 +305,7 @@ class VoiceManager:
         # TTS Engine 2: Kokoro-82M (ONNX CPU in-process)
         self._kokoro_lock = asyncio.Lock()
         self._kokoro_model: Any = None
+        self._kokoro_voices_cache: frozenset[str] | None = None
         self._kokoro_state: str = "unloaded"
         self._kokoro_error: str | None = None
 
@@ -316,6 +318,32 @@ class VoiceManager:
         self._qwen_state: str = "unloaded"
         self._qwen_error: str | None = None
         self._qwen_logs: deque[str] = deque(maxlen=40)
+
+        # Short-TTL disk probe cache so /api/status never runs recursive rglob() on every poll.
+        self._asset_probe_cache: tuple[float, tuple[str, str], dict[str, bool]] | None = None
+
+    def _probe_assets(self, cfg: VoiceSettings, *, force: bool = False) -> dict[str, bool]:
+        key = (cfg.stt_model_path, cfg.tts_model_path)
+        now = time.monotonic()
+        cached = self._asset_probe_cache
+        if not force and cached is not None and cached[1] == key and (now - cached[0]) < 10.0:
+            return cached[2]
+        stt_bin = self.nemo_exe.is_file()
+        stt_model = self._stt_model_exists(cfg.stt_model_path)
+        qwen_model = self._qwen_model_exists(cfg.tts_model_path)
+        qwen_overlay = (self.tts_site / "transformers").is_dir()
+        result = {
+            "stt_bin": stt_bin,
+            "stt_model": stt_model,
+            "qwen_model": qwen_model,
+            "qwen_overlay": qwen_overlay,
+            "qwen_avail": bool(qwen_model and qwen_overlay),
+            "kokoro_avail": self._kokoro_available(),
+            "magpie_avail": self._magpie_available(),
+            "vad_avail": vad_available(),
+        }
+        self._asset_probe_cache = (now, key, result)
+        return result
 
     def _stt_model_exists(self, path_str: str) -> bool:
         try:
@@ -348,14 +376,21 @@ class VoiceManager:
     def _proc_alive(self, proc: subprocess.Popen[bytes] | None) -> bool:
         return proc is not None and proc.poll() is None
 
-    def _resolve_active_tts_engine(self, requested: str | None = None) -> str:
+    def _resolve_active_tts_engine(
+        self,
+        requested: str | None = None,
+        *,
+        avail: dict[str, bool] | None = None,
+    ) -> str:
         cfg = self._get_settings()
         cand = requested or cfg.tts_engine
-        avail = {
-            "magpie": self._magpie_available(),
-            "kokoro": self._kokoro_available(),
-            "qwen3": self._qwen_model_exists(cfg.tts_model_path) and (self.tts_site / "transformers").is_dir(),
-        }
+        if avail is None:
+            probed = self._probe_assets(cfg)
+            avail = {
+                "magpie": probed["magpie_avail"],
+                "kokoro": probed["kokoro_avail"],
+                "qwen3": probed["qwen_avail"],
+            }
         if cand in avail and avail[cand]:
             return cand
         for fallback in ("magpie", "kokoro", "qwen3"):
@@ -365,14 +400,15 @@ class VoiceManager:
 
     def status(self) -> dict[str, Any]:
         cfg = self._get_settings()
-        stt_bin = self.nemo_exe.is_file()
-        stt_model = self._stt_model_exists(cfg.stt_model_path)
-
-        qwen_model = self._qwen_model_exists(cfg.tts_model_path)
-        qwen_overlay = (self.tts_site / "transformers").is_dir()
-        qwen_avail = bool(qwen_model and qwen_overlay)
-        kokoro_avail = self._kokoro_available()
-        magpie_avail = self._magpie_available()
+        probed = self._probe_assets(cfg)
+        stt_bin = probed["stt_bin"]
+        stt_model = probed["stt_model"]
+        qwen_model = probed["qwen_model"]
+        qwen_overlay = probed["qwen_overlay"]
+        qwen_avail = probed["qwen_avail"]
+        kokoro_avail = probed["kokoro_avail"]
+        magpie_avail = probed["magpie_avail"]
+        vad_ok = probed["vad_avail"]
 
         if self._stt_state == "loaded" and not self._proc_alive(self._stt_proc):
             self._stt_state = "unloaded"
@@ -418,7 +454,9 @@ class VoiceManager:
                 "error": self._qwen_error,
             },
         }
-        active_engine = self._resolve_active_tts_engine()
+        active_engine = self._resolve_active_tts_engine(
+            avail={"magpie": magpie_avail, "kokoro": kokoro_avail, "qwen3": qwen_avail}
+        )
         active_info = engines.get(active_engine, engines["qwen3"])
 
         return {
@@ -447,8 +485,8 @@ class VoiceManager:
                 "error": active_info["error"],
             },
             "wake": {
-                "available": bool(stt_bin and stt_model and vad_available()),
-                "vad_available": vad_available(),
+                "available": bool(stt_bin and stt_model and vad_ok),
+                "vad_available": vad_ok,
                 "enabled": cfg.wake_enabled,
                 "wake_word": cfg.wake_word,
                 "sensitivity": cfg.wake_sensitivity,
@@ -704,7 +742,7 @@ class VoiceManager:
                             return f"http://127.0.0.1:{port}"
                     except Exception:
                         pass
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.06)
 
             self._terminate_proc(proc)
             self._stt_proc = None
@@ -786,7 +824,7 @@ class VoiceManager:
                             return f"http://127.0.0.1:{port}"
                     except Exception:
                         pass
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.06)
 
             self._terminate_proc(proc)
             self._magpie_proc = None
@@ -811,6 +849,7 @@ class VoiceManager:
                 model_path = str(self.kokoro_dir / "kokoro-v1.0.onnx")
                 voices_path = str(self.kokoro_dir / "voices-v1.0.bin")
                 self._kokoro_model = await asyncio.to_thread(Kokoro, model_path, voices_path)
+                self._kokoro_voices_cache = frozenset(self._kokoro_model.get_voices())
                 self._kokoro_state = "loaded"
                 return self._kokoro_model
             except Exception as exc:
@@ -892,7 +931,7 @@ class VoiceManager:
                             return f"http://127.0.0.1:{port}"
                     except Exception:
                         pass
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.08)
 
             self._terminate_proc(proc)
             self._qwen_proc = None
@@ -972,12 +1011,26 @@ class VoiceManager:
             wav_bytes = resp.content
             elapsed = round(time.perf_counter() - t0, 3)
         duration = ""
-        try:
-            info = sf.info(io.BytesIO(wav_bytes))
-            duration = str(round(info.duration, 3))
-            sr = str(info.samplerate)
-        except Exception:
-            sr = "22050"
+        sr = "22050"
+        # Fast O(1) RIFF/WAVE header parse avoids spawning libsndfile on every synthesized sentence.
+        if len(wav_bytes) >= 44 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE" and wav_bytes[12:16] == b"fmt ":
+            try:
+                _audio_fmt, _ch, sr_i, byte_rate = struct.unpack_from("<HHII", wav_bytes, 20)
+                if sr_i > 0 and byte_rate > 0:
+                    sr = str(sr_i)
+                    data_pos = wav_bytes.find(b"data", 36, min(len(wav_bytes), 256))
+                    if data_pos != -1 and data_pos + 8 <= len(wav_bytes):
+                        data_bytes = struct.unpack_from("<I", wav_bytes, data_pos + 4)[0]
+                        duration = str(round(data_bytes / float(byte_rate), 3))
+            except Exception:
+                pass
+        if not duration:
+            try:
+                info = sf.info(io.BytesIO(wav_bytes))
+                duration = str(round(info.duration, 3))
+                sr = str(info.samplerate)
+            except Exception:
+                sr = "22050"
         return wav_bytes, {
             "X-TTS-Engine": "magpie",
             "X-Audio-Duration": duration,
@@ -989,7 +1042,7 @@ class VoiceManager:
     async def _synthesize_kokoro(self, spoken: str, *, voice: str | None, speed: float | None) -> tuple[bytes, dict[str, str]]:
         cfg = self._get_settings()
         kokoro = await self.ensure_kokoro()
-        available_voices = set(kokoro.get_voices())
+        available_voices = self._kokoro_voices_cache or frozenset(kokoro.get_voices())
         chosen_voice = voice if (voice and voice in available_voices) else (cfg.kokoro_voice if cfg.kokoro_voice in available_voices else "af_heart")
         chosen_speed = float(speed) if speed is not None else float(cfg.kokoro_speed)
         chosen_speed = max(0.5, min(2.0, chosen_speed))
@@ -1026,17 +1079,18 @@ class VoiceManager:
         chosen_instruct = cfg.tts_instruct if instruct is None else instruct
         base_url = await self.ensure_qwen_tts()
         async with self._qwen_synth_lock:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    f"{base_url}/synthesize",
-                    json={
-                        "text": spoken,
-                        "speaker": chosen_speaker,
-                        "language": chosen_language,
-                        "instruct": chosen_instruct,
-                        "max_new_tokens": max_new_tokens,
-                    },
-                )
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{base_url}/synthesize",
+                json={
+                    "text": spoken,
+                    "speaker": chosen_speaker,
+                    "language": chosen_language,
+                    "instruct": chosen_instruct,
+                    "max_new_tokens": max_new_tokens,
+                },
+                timeout=180.0,
+            )
         if resp.status_code != 200:
             detail = resp.text[:300]
             try:

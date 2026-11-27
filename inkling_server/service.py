@@ -1,4 +1,6 @@
 import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import json
 import os
@@ -13,7 +15,7 @@ from .errors import ModelLoadCancelled
 from .system_memory import system_memory
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamEvent:
     kind: str
     data: Any
@@ -38,10 +40,29 @@ class ModelService:
         self._load_cancel: threading.Event | None = None
         self._unload_requests = 0
         self._load_progress = None
+        self._engine_supports_reasoning_cache: tuple[int, bool] | None = None
+        # Dedicated single-thread executor pins all CUDA load/generate/unload work to one OS thread
+        # so inference never queues behind file/search/memory threads on the default pool.
+        self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inkling-gpu")
 
     def _run_exclusive(self, func, *args):
         with self._execution_lock:
             return func(*args)
+
+    def _run_on_gpu(self, func, *args):
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._gpu_executor, self._run_exclusive, func, *args)
+
+    def _supports_reasoning(self, engine) -> bool:
+        cached = self._engine_supports_reasoning_cache
+        if cached is not None and cached[0] == id(engine):
+            return cached[1]
+        params = inspect.signature(engine.generate).parameters
+        supports = "emit_reasoning" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        self._engine_supports_reasoning_cache = (id(engine), supports)
+        return supports
 
     @staticmethod
     def _load_engine(settings, cancel, progress=None):
@@ -95,20 +116,18 @@ class ModelService:
         # Generation options are captured per request and can change while a request runs.
         with self._settings_lock:
             if settings.load == self.settings.load:
-                merged = Settings(load=self.settings.load.model_copy(deep=True),
-                                  generation=settings.generation.model_copy(deep=True),
-                                  mcp_servers=[s.model_copy(deep=True) for s in settings.mcp_servers])
+                merged = settings.model_copy(deep=True)
                 self._write_settings_unlocked(json.dumps(merged.model_dump(), indent=2))
                 self.settings = merged
                 return self.status()
         async with self._lock:
             if self.engine:
                 old_settings = self.engine.settings.model_copy(deep=True)
-                await asyncio.to_thread(self._run_exclusive, self.engine.update_settings, settings.load)
+                await self._run_on_gpu(self.engine.update_settings, settings.load)
                 try:
                     self._store_settings(settings)
                 except Exception:
-                    await asyncio.to_thread(self._run_exclusive, self.engine.update_settings, old_settings)
+                    await self._run_on_gpu(self.engine.update_settings, old_settings)
                     raise
             else:
                 self._store_settings(settings)
@@ -129,7 +148,7 @@ class ModelService:
                     self._load_progress = dict(progress)
             try:
                 load_settings = self.settings.load.model_copy(deep=True)
-                worker = asyncio.create_task(asyncio.to_thread(self._run_exclusive, self._load_engine, load_settings, cancel, report))
+                worker = asyncio.ensure_future(self._run_on_gpu(self._load_engine, load_settings, cancel, report))
                 try:
                     engine = await asyncio.shield(worker)
                 except asyncio.CancelledError:
@@ -139,7 +158,7 @@ class ModelService:
                     except Exception:
                         pass
                     else:
-                        await asyncio.to_thread(self._run_exclusive, engine.unload)
+                        await self._run_on_gpu(engine.unload)
                     self.state = "unloading" if self._unload_requests else "unloaded"
                     raise
                 self.engine = engine
@@ -172,7 +191,7 @@ class ModelService:
                     self.state = "unloading"
                     engine, self.engine = self.engine, None
                     try:
-                        worker = asyncio.create_task(asyncio.to_thread(self._run_exclusive, engine.unload))
+                        worker = asyncio.ensure_future(self._run_on_gpu(engine.unload))
                         try:
                             await asyncio.shield(worker)
                         except asyncio.CancelledError:
@@ -192,45 +211,109 @@ class ModelService:
             if self._unload_requests == 0 and self.engine is not None and self.state == "unloading":
                 self.state = "loaded"
 
+    async def complete(self, messages: list[dict], options: dict) -> tuple[list[str], list[str], dict]:
+        """Fast non-streaming generation path: zero per-token event-loop wakeups or queue allocations."""
+        async with self._lock:
+            if not self.engine or self.state != "loaded":
+                raise RuntimeError("Load the model before generating a response.")
+            cancel = threading.Event()
+            self._active_cancel = cancel
+            engine = self.engine
+            content: list[str] = []
+            reasoning: list[str] = []
+
+            def run():
+                if self._supports_reasoning(engine):
+                    return engine.generate(
+                        messages, options, content.append, cancel, emit_reasoning=reasoning.append,
+                    )
+                return engine.generate(messages, options, content.append, cancel)
+
+            worker = asyncio.ensure_future(self._run_on_gpu(run))
+            try:
+                result = await asyncio.shield(worker)
+                return content, reasoning, result
+            except BaseException:
+                cancel.set()
+                try:
+                    await asyncio.shield(worker)
+                except Exception:
+                    pass
+                raise
+            finally:
+                if self._active_cancel is cancel:
+                    self._active_cancel = None
+
     async def stream(self, messages: list[dict], options: dict):
         async with self._lock:
             if not self.engine or self.state != "loaded":
                 raise RuntimeError("Load the model before generating a response.")
             loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[StreamEvent] = asyncio.Queue()
+            buf: deque[StreamEvent] = deque()
+            buf_lock = threading.Lock()
+            waiter: asyncio.Future | None = None
+            notified = False
             cancel = threading.Event()
             self._active_cancel = cancel
             engine = self.engine
 
-            def push(kind, data):
-                loop.call_soon_threadsafe(queue.put_nowait, StreamEvent(kind, data))
+            def wake_consumer():
+                nonlocal waiter, notified
+                with buf_lock:
+                    notified = False
+                w = waiter
+                if w is not None and not w.done():
+                    waiter = None
+                    w.set_result(None)
+
+            def push(kind: str, data: Any):
+                nonlocal notified
+                ev = StreamEvent(kind, data)
+                with buf_lock:
+                    buf.append(ev)
+                    should_notify = not notified
+                    if should_notify:
+                        notified = True
+                if should_notify:
+                    loop.call_soon_threadsafe(wake_consumer)
+
+            def push_token(token: str):
+                push("token", token)
+
+            def push_reasoning(token: str):
+                push("reasoning", token)
 
             def run():
                 try:
-                    params = inspect.signature(engine.generate).parameters
-                    if "emit_reasoning" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        result = self._run_exclusive(
-                            lambda: engine.generate(
-                                messages,
-                                options,
-                                lambda token: push("token", token),
-                                cancel,
-                                emit_reasoning=lambda token: push("reasoning", token),
-                            )
+                    if self._supports_reasoning(engine):
+                        result = engine.generate(
+                            messages, options, push_token, cancel, emit_reasoning=push_reasoning,
                         )
                     else:
-                        result = self._run_exclusive(engine.generate, messages, options, lambda token: push("token", token), cancel)
+                        result = engine.generate(messages, options, push_token, cancel)
                     push("done", result)
                 except Exception as exc:
                     push("error", str(exc))
 
-            task = asyncio.create_task(asyncio.to_thread(run))
+            task = asyncio.ensure_future(self._run_on_gpu(run))
             try:
                 while True:
-                    event = await queue.get()
-                    yield event
-                    if event.kind in ("done", "error"):
-                        break
+                    # Fast user-space drain without yielding to IOCP/selector when items are already buffered.
+                    while True:
+                        with buf_lock:
+                            if buf:
+                                event = buf.popleft()
+                            else:
+                                event = None
+                                if waiter is None or waiter.done():
+                                    waiter = loop.create_future()
+                                cur_waiter = waiter
+                        if event is None:
+                            break
+                        yield event
+                        if event.kind in ("done", "error"):
+                            return
+                    await cur_waiter
             finally:
                 cancel.set()
                 try:

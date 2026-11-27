@@ -305,10 +305,11 @@ func main() {
 	})
 	tray.SetMenu(menu)
 
-	// Periodically refresh the tray tooltip and status label from /api/status.
+	// Periodically refresh the tray tooltip and status label from /api/status (only update Win32 menu on change).
 	go func() {
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
+		lastLabel, lastTip := "", ""
 		for range ticker.C {
 			if quitting.Load() {
 				return
@@ -338,9 +339,14 @@ func main() {
 					tip = "Inkling Studio — " + st.State
 				}
 			}
+			if label == lastLabel && tip == lastTip {
+				continue
+			}
+			lastLabel, lastTip = label, tip
+			l, tp := label, tip
 			application.InvokeAsync(func() {
-				statusItem.SetLabel(label)
-				tray.SetTooltip(tip)
+				statusItem.SetLabel(l)
+				tray.SetTooltip(tp)
 				menu.Update()
 			})
 		}

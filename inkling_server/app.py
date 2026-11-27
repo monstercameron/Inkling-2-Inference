@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from .decision import DecisionRequest, DecisionService
 from .service import ModelService
 from .settings import Settings
 from .browser import BROWSER_TOOLS, BrowserSession
@@ -34,6 +35,7 @@ from .structured import validate_format
 
 MODEL_ID = "inkling-2-mini"
 service = ModelService()
+decision_service = DecisionService()
 browser = BrowserSession()
 mcp_manager = McpManager()
 memory_store = MemoryStore()
@@ -46,32 +48,68 @@ async def lifespan(app: FastAPI):
     if service.settings.mcp_servers:
         await mcp_manager.sync(service.settings.mcp_servers)
     yield
+    search_manager.close()
     await voice_manager.shutdown()
     await mcp_manager.shutdown()
+    await decision_service.unload()
     await service.unload()
     await browser.shutdown()
 
 
 app = FastAPI(title="Inkling 2 Mini", lifespan=lifespan)
 
+_GWC_NOCACHE_PATHS = frozenset(("/", "/index.html", "/app.css", "/app.wasm", "/wasm_exec.js"))
+_V1_PREFLIGHT_HEADERS = [
+    (b"access-control-allow-origin", b"*"),
+    (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
+    (b"access-control-allow-headers", b"Authorization, Content-Type, X-Requested-With"),
+    (b"access-control-max-age", b"600"),
+]
 
-@app.middleware("http")
-async def openai_cors_middleware(request: Request, call_next):
-    if request.url.path.startswith("/v1/"):
-        if request.method == "OPTIONS":
-            return Response(status_code=204, headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Requested-With",
-                "Access-Control-Max-Age": "600",
-            })
-        response = await call_next(request)
-        response.headers.setdefault("Access-Control-Allow-Origin", "*")
-        return response
-    response = await call_next(request)
-    if request.url.path in ("/", "/index.html", "/app.css", "/app.wasm", "/wasm_exec.js"):
-        response.headers["Cache-Control"] = "no-cache"
-    return response
+
+class _OpenAICorsAndCacheMiddleware:
+    """Pure ASGI middleware (zero BaseHTTPMiddleware task-group/channel overhead on SSE streams)."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path.startswith("/v1/"):
+            if scope.get("method") == "OPTIONS":
+                await send({"type": "http.response.start", "status": 204, "headers": _V1_PREFLIGHT_HEADERS})
+                await send({"type": "http.response.body", "body": b""})
+                return
+
+            async def send_v1(message):
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers") or ())
+                    if not any(k.lower() == b"access-control-allow-origin" for k, _ in headers):
+                        headers.append((b"access-control-allow-origin", b"*"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.app(scope, receive, send_v1)
+            return
+
+        if path in _GWC_NOCACHE_PATHS:
+            async def send_gwc(message):
+                if message["type"] == "http.response.start":
+                    headers = [(k, v) for k, v in (message.get("headers") or ()) if k.lower() != b"cache-control"]
+                    headers.append((b"cache-control", b"no-cache"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.app(scope, receive, send_gwc)
+            return
+
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_OpenAICorsAndCacheMiddleware)
 
 
 @app.exception_handler(HTTPException)
@@ -252,7 +290,14 @@ def api_error(error: Exception, status: int = 400):
     raise HTTPException(status_code=status, detail=str(error)) from error
 
 
+_LAN_IP_CACHE: tuple[float, list[str]] = (0.0, [])
+
+
 def _lan_ipv4_addresses() -> list[str]:
+    global _LAN_IP_CACHE
+    now = time.monotonic()
+    if now - _LAN_IP_CACHE[0] < 30.0 and _LAN_IP_CACHE[1] is not None and _LAN_IP_CACHE[0] > 0.0:
+        return list(_LAN_IP_CACHE[1])
     ips: list[str] = []
     seen: set[str] = set()
     try:
@@ -272,7 +317,8 @@ def _lan_ipv4_addresses() -> list[str]:
                 ips.append(ip)
     except OSError:
         pass
-    return ips
+    _LAN_IP_CACHE = (now, ips)
+    return list(ips)
 
 
 def _is_local_or_lan_host(host: str) -> bool:
@@ -310,6 +356,7 @@ def _is_allowed_origin(origin: str | None, request_host: str | None = None) -> b
 
 
 def _with_capabilities(data: dict[str, Any]) -> dict[str, Any]:
+    data["decision"] = decision_service.status()
     data["mcp"] = mcp_manager.status()
     data["fs"] = {"available": True, "tool_count": len(FS_TOOLS)}
     data["notify"] = {"available": True, "tool_count": len(NOTIFY_TOOLS)}
@@ -492,8 +539,8 @@ async def browser_action(action: BrowserAction, request: Request):
     check_local_origin(request)
     try:
         result = await browser.call("action", action.name, action.arguments)
-        # Browser JavaScript results can include values JSON cannot represent.
-        return json.loads(json.dumps(result, ensure_ascii=False, default=str))
+        # Browser JavaScript results can include values JSON cannot represent; serialize once directly.
+        return Response(content=json.dumps(result, ensure_ascii=False, default=str), media_type="application/json")
     except Exception as exc:
         api_error(exc)
 
@@ -545,7 +592,7 @@ async def mcp_call(call: McpToolCall, request: Request):
     check_local_origin(request)
     try:
         result = await mcp_manager.call_tool(call.name, call.arguments)
-        return json.loads(json.dumps(result, ensure_ascii=False, default=str))
+        return Response(content=json.dumps(result, ensure_ascii=False, default=str), media_type="application/json")
     except Exception as exc:
         api_error(exc)
 
@@ -562,16 +609,48 @@ async def mcp_server_endpoint(request: Request):
             return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
         replies = []
         for item in body:
-            reply = await handle_mcp_request(item, service, voice_manager, search_manager)
+            reply = await handle_mcp_request(item, service, voice_manager, search_manager, decision_service)
             if reply is not None:
                 replies.append(reply)
         if not replies:
             return Response(status_code=202)
         return JSONResponse(content=replies)
-    reply = await handle_mcp_request(body, service, voice_manager, search_manager)
+    reply = await handle_mcp_request(body, service, voice_manager, search_manager, decision_service)
     if reply is None:
         return Response(status_code=202)
     return JSONResponse(content=reply)
+
+
+@app.get("/api/decision/status")
+async def decision_status():
+    return decision_service.status()
+
+
+@app.post("/v1/systemone")
+async def systemone(body: DecisionRequest, request: Request):
+    check_local_origin(request)
+    try:
+        return await decision_service.decide_validated(body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        api_error(exc)
+    except Exception as exc:
+        api_error(exc, status=503)
+
+
+@app.post("/api/decision/load")
+async def decision_load(request: Request):
+    check_local_origin(request)
+    try:
+        return await decision_service.warm()
+    except Exception as exc:
+        api_error(exc, status=503)
+
+
+@app.post("/api/decision/unload")
+async def decision_unload(request: Request):
+    check_local_origin(request)
+    await decision_service.unload()
+    return decision_service.status()
 
 
 @app.post("/api/model/load")
@@ -977,15 +1056,22 @@ async def chat(request: ChatRequest):
     if response_format is None:
         mode = options.pop("response_format")
         schema_text = options.pop("json_schema")
-        response_format = {"type": mode}
-        if mode == "json_schema":
-            response_format["json_schema"] = {"name": "response", "schema": json.loads(schema_text)}
+        if mode == "text":
+            options["response_format"] = {"type": "text"}
+        else:
+            response_format = {"type": mode}
+            if mode == "json_schema":
+                response_format["json_schema"] = {"name": "response", "schema": json.loads(schema_text)}
+            try:
+                options["response_format"] = validate_format(response_format)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         options.pop("json_schema", None)
-    try:
-        options["response_format"] = validate_format(response_format)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            options["response_format"] = validate_format(response_format)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     tools = [tool.model_dump(exclude_none=True) for tool in (request.tools or [])]
     for tool in tools:
         tool["function"].setdefault("parameters", {"type": "object", "properties": {}})
@@ -1027,49 +1113,71 @@ async def chat(request: ChatRequest):
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
     if request.stream:
+        sse_head = (
+            f'data: {{"id":{json.dumps(completion_id)},"object":"chat.completion.chunk",'
+            f'"created":{created},"model":"{MODEL_ID}","choices":[{{"index":0,"delta":'
+        ).encode("utf-8")
+        sse_tail = b',"finish_reason":null}]}\n\n'
+        sse_role_chunk = sse_head + b'{"role":"assistant","content":""}' + sse_tail
+        sse_content_prefix = sse_head + b'{"content":'
+        sse_reasoning_prefix = sse_head + b'{"reasoning_content":'
+        sse_delta_suffix = b"}" + sse_tail
+
         async def generate_events():
-            yield "data: " + json.dumps(chunk({"role": "assistant", "content": ""})) + "\n\n"
+            yield sse_role_chunk
             try:
                 async for event in service.stream(messages, options):
                     if event.kind == "token":
-                        yield "data: " + json.dumps(chunk({"content": event.data}), ensure_ascii=False) + "\n\n"
+                        yield sse_content_prefix + json.dumps(event.data, ensure_ascii=False).encode("utf-8") + sse_delta_suffix
                     elif event.kind == "reasoning":
-                        yield "data: " + json.dumps(chunk({"reasoning_content": event.data}), ensure_ascii=False) + "\n\n"
+                        yield sse_reasoning_prefix + json.dumps(event.data, ensure_ascii=False).encode("utf-8") + sse_delta_suffix
                     elif event.kind == "error":
-                        yield "data: " + json.dumps({"error": {"message": event.data, "type": "inference_error"}}) + "\n\n"
+                        yield b"data: " + json.dumps({"error": {"message": event.data, "type": "inference_error"}}).encode("utf-8") + b"\n\n"
                     else:
                         calls = event.data.get("tool_calls", [])
                         if calls:
-                            yield "data: " + json.dumps(chunk({"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}), ensure_ascii=False) + "\n\n"
+                            yield b"data: " + json.dumps(chunk({"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}), ensure_ascii=False).encode("utf-8") + b"\n\n"
                         final_chunk = chunk({}, event.data.get("finish_reason", "stop"))
                         if event.data.get("metrics"):
                             final_chunk["metrics"] = event.data["metrics"]
-                        yield "data: " + json.dumps(final_chunk) + "\n\n"
+                        yield b"data: " + json.dumps(final_chunk).encode("utf-8") + b"\n\n"
                         if request.stream_options and request.stream_options.get("include_usage"):
                             usage = {"id": completion_id, "object": "chat.completion.chunk", "created": created,
                                      "model": MODEL_ID, "choices": [], "usage": event.data.get("usage", {})}
-                            yield "data: " + json.dumps(usage) + "\n\n"
+                            yield b"data: " + json.dumps(usage).encode("utf-8") + b"\n\n"
             except RuntimeError as exc:
-                yield "data: " + json.dumps({"error": {"message": str(exc), "type": "inference_error"}}) + "\n\n"
-            yield "data: [DONE]\n\n"
+                yield b"data: " + json.dumps({"error": {"message": str(exc), "type": "inference_error"}}).encode("utf-8") + b"\n\n"
+            yield b"data: [DONE]\n\n"
 
-        return StreamingResponse(generate_events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+        return StreamingResponse(
+            generate_events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     content = []
     reasoning_parts = []
     result = {}
     try:
-        async for event in service.stream(messages, options):
-            if event.kind == "token":
-                content.append(event.data)
-            elif event.kind == "reasoning":
-                reasoning_parts.append(event.data)
-            elif event.kind == "error":
-                raise HTTPException(status_code=500, detail=event.data)
-            else:
-                result = event.data
+        complete_fn = getattr(service, "complete", None)
+        if complete_fn is not None:
+            content, reasoning_parts, result = await complete_fn(messages, options)
+        else:
+            async for event in service.stream(messages, options):
+                if event.kind == "token":
+                    content.append(event.data)
+                elif event.kind == "reasoning":
+                    reasoning_parts.append(event.data)
+                elif event.kind == "error":
+                    raise HTTPException(status_code=500, detail=event.data)
+                else:
+                    result = event.data
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     calls = result.get("tool_calls", [])
     message = {"role": "assistant", "content": "".join(content) if content or not calls else None}
     reasoning_text = "".join(reasoning_parts) or result.get("reasoning_content")

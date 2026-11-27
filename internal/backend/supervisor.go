@@ -30,8 +30,22 @@ const (
 	DefaultURL      = "http://127.0.0.1:8297"
 )
 
-// LANIPs returns active non-loopback IPv4 LAN addresses for this machine.
+var (
+	lanIPCacheMu sync.RWMutex
+	lanIPCacheAt time.Time
+	lanIPCache   []string
+)
+
+// LANIPs returns active non-loopback IPv4 LAN addresses for this machine (30s TTL cache).
 func LANIPs() []string {
+	lanIPCacheMu.RLock()
+	if !lanIPCacheAt.IsZero() && time.Since(lanIPCacheAt) < 30*time.Second {
+		out := append([]string(nil), lanIPCache...)
+		lanIPCacheMu.RUnlock()
+		return out
+	}
+	lanIPCacheMu.RUnlock()
+
 	var ips []string
 	seen := map[string]struct{}{}
 	if conn, err := net.Dial("udp", "192.0.2.1:80"); err == nil {
@@ -75,6 +89,10 @@ func LANIPs() []string {
 			}
 		}
 	}
+	lanIPCacheMu.Lock()
+	lanIPCache = append([]string(nil), ips...)
+	lanIPCacheAt = time.Now()
+	lanIPCacheMu.Unlock()
 	return ips
 }
 
@@ -149,6 +167,21 @@ func FindProjectRoot() (string, error) {
 	return "", errors.New("could not locate Inkling Studio project root (inkling_server/app.py)")
 }
 
+func newLowLatencyTransport(disableCompression bool) *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       4 * time.Second, // Stay below uvicorn's 5s keep-alive timeout to avoid stale-socket errors on PUT/POST.
+		ResponseHeaderTimeout: 0,
+		ExpectContinueTimeout: 0,
+		DisableCompression:    disableCompression,
+	}
+}
+
 // NewSupervisor creates a Supervisor targeting DefaultURL (or baseURL if non-empty).
 func NewSupervisor(projectRoot, baseURL string) *Supervisor {
 	if strings.TrimSpace(baseURL) == "" {
@@ -157,7 +190,10 @@ func NewSupervisor(projectRoot, baseURL string) *Supervisor {
 	return &Supervisor{
 		BaseURL:     strings.TrimRight(baseURL, "/"),
 		ProjectRoot: projectRoot,
-		http:        &http.Client{Timeout: 4 * time.Second},
+		http: &http.Client{
+			Timeout:   4 * time.Second,
+			Transport: newLowLatencyTransport(false),
+		},
 	}
 }
 
@@ -237,6 +273,7 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 		"-m", "uvicorn", "inkling_server.app:app",
 		"--host", bindHost,
 		"--port", port,
+		"--no-access-log",
 	)
 	cmd.Dir = s.ProjectRoot
 	cmd.Stdout = logFile
@@ -273,7 +310,7 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) (bool, error) {
 		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
 			return false, fmt.Errorf("inkling server exited during startup; check %s", filepath.Join(logDir, "server.log"))
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return false, fmt.Errorf("inkling server did not become ready within 35s; check %s", filepath.Join(logDir, "server.log"))
 }
@@ -316,7 +353,7 @@ func (s *Supervisor) postJSON(ctx context.Context, path string, body any, timeou
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{Timeout: timeout, Transport: s.http.Transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -386,6 +423,7 @@ func (s *Supervisor) ProxyHandler() http.Handler {
 		})
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = newLowLatencyTransport(true)
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origDirector(req)
@@ -399,6 +437,7 @@ func (s *Supervisor) ProxyHandler() http.Handler {
 			}
 		}
 	}
-	proxy.FlushInterval = 40 * time.Millisecond
+	// Negative FlushInterval flushes every SSE chunk immediately with zero buffering delay.
+	proxy.FlushInterval = -1
 	return proxy
 }

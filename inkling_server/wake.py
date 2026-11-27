@@ -11,6 +11,7 @@ Two-stage pipeline designed for near-zero idle power:
 
 from __future__ import annotations
 
+import functools
 import re
 import struct
 import threading
@@ -30,12 +31,13 @@ CONTEXT_SAMPLES = 64
 _VAD_SESSION_LOCK = threading.Lock()
 _VAD_SESSION: Any = None
 _VAD_MODEL_PATH: Path | None = None
+_VAD_PROBED: bool = False
 
 
 def find_silero_vad_onnx() -> Path | None:
     """Locate the bundled Silero VAD ONNX model inside the installed silero_vad package."""
-    global _VAD_MODEL_PATH
-    if _VAD_MODEL_PATH is not None and _VAD_MODEL_PATH.is_file():
+    global _VAD_MODEL_PATH, _VAD_PROBED
+    if _VAD_PROBED:
         return _VAD_MODEL_PATH
     try:
         import silero_vad
@@ -45,9 +47,11 @@ def find_silero_vad_onnx() -> Path | None:
             matches = list(pkg_dir.rglob(name))
             if matches:
                 _VAD_MODEL_PATH = matches[0]
+                _VAD_PROBED = True
                 return _VAD_MODEL_PATH
     except Exception:
         pass
+    _VAD_PROBED = True
     return None
 
 
@@ -86,19 +90,18 @@ class SileroVadStream:
 
     def reset(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
+        self._buf = np.zeros((1, CONTEXT_SAMPLES + FRAME_SAMPLES), dtype=np.float32)
         self._pending.clear()
 
     def _score_frame(self, frame_bytes: bytes) -> float:
-        samples = np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
-        chunk = samples.reshape(1, FRAME_SAMPLES)
-        inp = np.concatenate([self._context, chunk], axis=1)
+        # Fill pre-allocated contiguous buffer in-place (zero per-frame np.concatenate allocations).
+        self._buf[0, CONTEXT_SAMPLES:] = np.frombuffer(frame_bytes, dtype="<i2") * (1.0 / 32768.0)
         out, next_state = self._session.run(
             None,
-            {"input": inp, "state": self._state, "sr": self._sr},
+            {"input": self._buf, "state": self._state, "sr": self._sr},
         )
         self._state = next_state
-        self._context = inp[:, -CONTEXT_SAMPLES:]
+        self._buf[0, :CONTEXT_SAMPLES] = self._buf[0, -CONTEXT_SAMPLES:]
         return float(out[0, 0])
 
     def feed(self, pcm16_bytes: bytes) -> list[tuple[bytes, float]]:
@@ -153,6 +156,17 @@ def _wake_aliases(wake_word: str) -> list[str]:
     return aliases
 
 
+@functools.lru_cache(maxsize=32)
+def _wake_pattern(wake_word: str) -> re.Pattern[str]:
+    aliases = _wake_aliases(wake_word)
+    escaped = "|".join(re.escape(a) for a in aliases)
+    return re.compile(rf"(?i)\b(?:(?:hey|ok|okay)\s+)?(?:{escaped})\b[\s,.:;!?-]*")
+
+
+_WS_RE = re.compile(r"\s+")
+_LEAD_PUNCT_RE = re.compile(r"^[,.:;!?-]+\s*")
+
+
 def match_wake_word(transcript: str, wake_word: str = "computer") -> tuple[bool, str]:
     """Check if transcript contains the wake word and extract any trailing command.
 
@@ -162,26 +176,20 @@ def match_wake_word(transcript: str, wake_word: str = "computer") -> tuple[bool,
     - "Hey computer" -> (True, "")
     - "Pass me the coffee." -> (False, "")
     """
-    text = re.sub(r"\s+", " ", (transcript or "").strip())
+    text = _WS_RE.sub(" ", (transcript or "").strip())
     if not text:
         return False, ""
-    aliases = _wake_aliases(wake_word)
-    escaped = "|".join(re.escape(a) for a in aliases)
-    # Match optional polite prefix ("hey", "ok", "okay") + wake word on word boundaries.
-    pattern = re.compile(
-        rf"(?i)\b(?:(?:hey|ok|okay)\s+)?(?:{escaped})\b[\s,.:;!?-]*"
-    )
-    match = pattern.search(text)
+    match = _wake_pattern(wake_word).search(text)
     if not match:
         return False, ""
     # Guard against accidental mid-sentence mentions in long unrelated sentences:
     # allow at most 3 short words before the wake word (e.g. "um hey computer").
-    prefix_words = [w for w in re.split(r"\s+", text[: match.start()].strip()) if w]
+    prefix_words = [w for w in _WS_RE.split(text[: match.start()].strip()) if w]
     if len(prefix_words) > 3:
         return False, ""
     trailing = text[match.end() :].strip()
     # Strip leading punctuation leftovers if any.
-    trailing = re.sub(r"^[,.:;!?-]+\s*", "", trailing).strip()
+    trailing = _LEAD_PUNCT_RE.sub("", trailing).strip()
     return True, trailing
 
 

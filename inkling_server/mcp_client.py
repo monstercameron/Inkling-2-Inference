@@ -354,6 +354,23 @@ class McpManager:
         self._states: dict[str, dict[str, Any]] = {}
         self._tools: list[dict[str, Any]] = []
         self._tool_map: dict[str, tuple[str, str]] = {}
+        self._status_cache: dict[str, Any] = {"servers": [], "tool_count": 0}
+
+    def _rebuild_status_cache(self):
+        servers = []
+        for cfg in self._configs:
+            info = self._states.get(cfg.name, {"name": cfg.name, "transport": cfg.transport, "enabled": cfg.enabled,
+                                               "state": "disconnected", "error": None, "raw_tools": []})
+            servers.append({
+                "name": info["name"],
+                "transport": info["transport"],
+                "enabled": info["enabled"],
+                "state": info["state"],
+                "error": info["error"],
+                "tool_count": len(info["raw_tools"]),
+                "tools": [t.get("name") for t in info["raw_tools"] if isinstance(t, dict) and t.get("name")],
+            })
+        self._status_cache = {"servers": servers, "tool_count": len(self._tools)}
 
     def _rebuild_tool_index(self):
         used: set[str] = set()
@@ -383,27 +400,39 @@ class McpManager:
                 tool_map[exposed] = (cfg.name, orig_name)
         self._tools = openai_tools
         self._tool_map = tool_map
+        self._rebuild_status_cache()
+
+    async def _connect_one(self, cfg):
+        if not cfg.enabled:
+            return cfg.name, None, {
+                "name": cfg.name, "transport": cfg.transport, "enabled": False,
+                "state": "disabled", "error": None, "raw_tools": [],
+            }
+        conn = StdioMcpConnection(cfg) if cfg.transport == "stdio" else HttpMcpConnection(cfg)
+        try:
+            raw_tools = await conn.start()
+            return cfg.name, conn, {
+                "name": cfg.name, "transport": cfg.transport, "enabled": True,
+                "state": "connected", "error": None, "raw_tools": raw_tools,
+            }
+        except Exception as exc:
+            await conn.close()
+            return cfg.name, None, {
+                "name": cfg.name, "transport": cfg.transport, "enabled": True,
+                "state": "error", "error": str(exc), "raw_tools": [],
+            }
 
     async def sync(self, configs: list[Any]) -> dict[str, Any]:
-        """Connect enabled MCP servers and close removed/disabled ones."""
+        """Connect enabled MCP servers concurrently and close removed/disabled ones."""
         async with self._lock:
             await self._close_all_unlocked()
             self._configs = list(configs)
-            for cfg in self._configs:
-                if not cfg.enabled:
-                    self._states[cfg.name] = {"name": cfg.name, "transport": cfg.transport, "enabled": False,
-                                              "state": "disabled", "error": None, "raw_tools": []}
-                    continue
-                conn = StdioMcpConnection(cfg) if cfg.transport == "stdio" else HttpMcpConnection(cfg)
-                try:
-                    raw_tools = await conn.start()
-                    self._connections[cfg.name] = conn
-                    self._states[cfg.name] = {"name": cfg.name, "transport": cfg.transport, "enabled": True,
-                                              "state": "connected", "error": None, "raw_tools": raw_tools}
-                except Exception as exc:
-                    await conn.close()
-                    self._states[cfg.name] = {"name": cfg.name, "transport": cfg.transport, "enabled": True,
-                                              "state": "error", "error": str(exc), "raw_tools": []}
+            if self._configs:
+                results = await asyncio.gather(*(self._connect_one(cfg) for cfg in self._configs))
+                for name, conn, state in results:
+                    if conn is not None:
+                        self._connections[name] = conn
+                    self._states[name] = state
             self._rebuild_tool_index()
             return self.status()
 
@@ -411,20 +440,7 @@ class McpManager:
         return await self.sync(self._configs)
 
     def status(self) -> dict[str, Any]:
-        servers = []
-        for cfg in self._configs:
-            info = self._states.get(cfg.name, {"name": cfg.name, "transport": cfg.transport, "enabled": cfg.enabled,
-                                               "state": "disconnected", "error": None, "raw_tools": []})
-            servers.append({
-                "name": info["name"],
-                "transport": info["transport"],
-                "enabled": info["enabled"],
-                "state": info["state"],
-                "error": info["error"],
-                "tool_count": len(info["raw_tools"]),
-                "tools": [t.get("name") for t in info["raw_tools"] if isinstance(t, dict) and t.get("name")],
-            })
-        return {"servers": servers, "tool_count": len(self._tools)}
+        return self._status_cache
 
     def openai_tools(self) -> list[dict[str, Any]]:
         return list(self._tools)
@@ -447,11 +463,9 @@ class McpManager:
         self._states.clear()
         self._tools = []
         self._tool_map = {}
-        for conn in conns:
-            try:
-                await conn.close()
-            except Exception:
-                pass
+        self._status_cache = {"servers": [], "tool_count": 0}
+        if conns:
+            await asyncio.gather(*(conn.close() for conn in conns), return_exceptions=True)
 
     async def shutdown(self):
         async with self._lock:

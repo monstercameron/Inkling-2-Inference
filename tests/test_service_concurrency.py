@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import threading
 import types
@@ -43,8 +44,12 @@ class ServiceConcurrencyTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(engine.started.wait, 5)
             updated = service.settings.model_copy(deep=True)
             updated.generation.max_tokens = 123
+            updated.voice.stt_model_path = "speech-test.gguf"
+            updated.search.max_results = 8
             result = await asyncio.wait_for(service.update_settings(updated), 1)
             self.assertEqual(result["settings"]["generation"]["max_tokens"], 123)
+            self.assertEqual(result["settings"], updated.model_dump())
+            self.assertEqual(json.loads(service.settings_path.read_text()), updated.model_dump())
             engine.release.set()
             events = await task
             self.assertEqual([event.kind for event in events], ["token", "done"])
@@ -172,6 +177,31 @@ class ServiceConcurrencyTest(unittest.IsolatedAsyncioTestCase):
             saved = service.settings.model_validate_json(service.settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved.generation.max_tokens, service.settings.generation.max_tokens)
             self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+
+    async def test_complete_and_coalesced_stream_burst_order(self):
+        service = ModelService()
+
+        class BurstEngine(FakeEngine):
+            def generate(self, messages, options, emit, cancel, emit_reasoning=None):
+                if emit_reasoning is not None:
+                    emit_reasoning("think-1")
+                    emit_reasoning("think-2")
+                for i in range(64):
+                    emit(f"tok-{i}")
+                return {"finish_reason": "stop", "usage": {"completion_tokens": 64}}
+
+        service.engine = BurstEngine(service.settings.load.model_copy(deep=True))
+        service.state = "loaded"
+
+        content, reasoning, result = await service.complete([], {})
+        self.assertEqual(reasoning, ["think-1", "think-2"])
+        self.assertEqual(content, [f"tok-{i}" for i in range(64)])
+        self.assertEqual(result["finish_reason"], "stop")
+
+        events = [ev async for ev in service.stream([], {})]
+        self.assertEqual([ev.data for ev in events if ev.kind == "reasoning"], ["think-1", "think-2"])
+        self.assertEqual([ev.data for ev in events if ev.kind == "token"], [f"tok-{i}" for i in range(64)])
+        self.assertEqual(events[-1].kind, "done")
 
 
 if __name__ == "__main__":

@@ -152,9 +152,11 @@ class MemoryStore:
         self.path = path or (Path(__file__).resolve().parent.parent / "memory.json")
         self._lock = threading.Lock()
         self._items: list[dict[str, Any]] = []
+        self._summary_cache: str | None = None
         self._load()
 
     def _load(self) -> None:
+        self._summary_cache = None
         if not self.path.is_file():
             self._items = []
             return
@@ -169,6 +171,7 @@ class MemoryStore:
             self._items = []
 
     def _persist_unlocked(self) -> None:
+        self._summary_cache = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps({"version": 1, "items": self._items}, indent=2, ensure_ascii=False)
         fd, tmp_name = tempfile.mkstemp(prefix=self.path.stem + ".", suffix=".tmp", dir=self.path.parent)
@@ -313,8 +316,14 @@ class MemoryStore:
             return dict(removed)
 
     def format_summary(self, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+        if max_chars == MAX_SUMMARY_CHARS:
+            cached = self._summary_cache
+            if cached is not None:
+                return cached
         items = self.list_items(include_done=False, limit=40)
         if not items:
+            if max_chars == MAX_SUMMARY_CHARS:
+                self._summary_cache = ""
             return ""
         grouped: dict[str, list[dict[str, Any]]] = {}
         for item in items:
@@ -334,10 +343,16 @@ class MemoryStore:
                 due = f" (due {it['due_at']})" if it.get("due_at") else ""
                 entry = f"- ({it['id']}) {prefix}{it['content']}{due}"
                 if used + len(entry) + 1 > max_chars:
-                    return "\n".join(lines)
+                    summary = "\n".join(lines)
+                    if max_chars == MAX_SUMMARY_CHARS:
+                        self._summary_cache = summary
+                    return summary
                 lines.append(entry)
                 used += len(entry) + 1
-        return "\n".join(lines)
+        summary = "\n".join(lines)
+        if max_chars == MAX_SUMMARY_CHARS:
+            self._summary_cache = summary
+        return summary
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}

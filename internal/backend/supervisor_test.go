@@ -1,11 +1,13 @@
 package backend
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestSupervisorStatusAndControlCalls(t *testing.T) {
@@ -69,5 +71,48 @@ func TestSupervisorStatusAndControlCalls(t *testing.T) {
 	}
 	if err := sup.UnloadModel(ctx); err != nil {
 		t.Fatalf("UnloadModel failed: %v", err)
+	}
+}
+
+func TestProxyHandlerFlushesSSEImmediately(t *testing.T) {
+	releaseSecond := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Errorf("upstream ResponseWriter does not implement http.Flusher")
+			return
+		}
+		_, _ = w.Write([]byte("data: first\n\n"))
+		flusher.Flush()
+		<-releaseSecond
+		_, _ = w.Write([]byte("data: second\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+	defer close(releaseSecond)
+
+	sup := NewSupervisor("", upstream.URL)
+	proxySrv := httptest.NewServer(sup.ProxyHandler())
+	defer proxySrv.Close()
+
+	start := time.Now()
+	resp, err := http.Get(proxySrv.URL + "/v1/chat/completions")
+	if err != nil {
+		t.Fatalf("GET through proxy failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first SSE line failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if line != "data: first\n" {
+		t.Fatalf("unexpected first SSE line: %q", line)
+	}
+	if elapsed > 25*time.Millisecond {
+		t.Fatalf("expected immediate SSE flush (<25ms), took %v", elapsed)
 	}
 }
