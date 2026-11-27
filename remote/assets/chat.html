@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#102c30">
+  {{if .Busy}}<noscript><meta http-equiv="refresh" content="2;url=/?view={{.Refresh}}#latest"></noscript>{{end}}
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/app.css">
+  <title>Inkling Remote</title>
+</head>
+<body>
+  <header><div class="mast">
+    <img src="/icon-192.png" width="42" height="42" alt="">
+    <div><h1>Inkling</h1><span>Remote chat</span></div>
+    {{if and .Turns (not .Busy)}}<form action="/new" method="post"><input type="hidden" name="form" value="{{.FormID}}"><button class="quiet">New chat</button></form>{{end}}
+  </div></header>
+  <main aria-label="Conversation">
+    {{if .Turns}}
+    {{range .Turns}}
+    <article><h2>You</h2><p class="user">{{.Prompt}}</p>
+      {{if .Reply}}<h2>Inkling</h2><p class="reply">{{.Reply}}</p>{{end}}
+    </article>
+    {{end}}
+    {{else}}
+    <section class="empty"><img src="/icon-192.png" width="68" height="68" alt="">
+      <h2>Ask Inkling.</h2><p>Your laptop runs the model.<br>Start a conversation below.</p>
+    </section>
+    {{end}}
+    <div id="latest"></div>
+  </main>
+  <footer><div class="controls">
+    <div id="chat-actions">{{if .Busy}}
+    <form class="pending" method="post" action="/stop"><input type="hidden" name="form" value="{{.FormID}}">
+      <p role="status">{{.Status}}</p><button>Stop</button>
+    </form>
+    {{else}}
+    {{if .Problem}}<div class="pending issue"><p role="status">{{.Problem}}</p>
+      {{if .Retry}}<form method="post" action="/retry"><input type="hidden" name="form" value="{{.FormID}}"><button>Retry</button></form>{{end}}
+    </div>{{end}}
+    <form method="post" action="/send" class="composer">
+      <input type="hidden" name="form" value="{{.FormID}}">
+      <label for="prompt">Message Inkling</label>
+      <textarea id="prompt" name="prompt" maxlength="8000" rows="2" placeholder="Type your message…" required></textarea>
+      <button class="send">Send</button>
+    </form>
+    {{end}}</div>
+    <div class="voice">
+      <button type="button" id="microphone" aria-pressed="false" disabled>Microphone</button>
+      <button type="button" id="wake" aria-pressed="false" disabled>Wake word</button>
+      <p role="status" id="voice-status">Loading voice…</p>
+    </div>
+  </div></footer>
+  <script src="/wasm_exec.js"></script>
+  <script nonce="{{.Nonce}}">
+    (async () => {
+      const go = new Go();
+      const {instance} = await WebAssembly.instantiateStreaming(fetch("/phone.wasm"), go.importObject);
+      await go.run(instance);
+    })().catch(() => {
+      document.getElementById("voice-status").textContent = "Voice failed to load. Refresh to try again.";
+      if (document.querySelector('form[action="/stop"]')) setTimeout(() => location.reload(), 2000);
+    });
+  </script>
+</body></html>

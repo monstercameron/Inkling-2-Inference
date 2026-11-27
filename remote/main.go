@@ -1,0 +1,218 @@
+// Inkling Remote serves chat on loopback. An optional outbound SSH reverse
+// forward connects the chat listener to a TLS reverse proxy on the user's VPS.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"inkling-studio/internal/backend"
+)
+
+const setupAddr = "127.0.0.1:8299"
+const chatAddr = "127.0.0.1:8300"
+const forward = "127.0.0.1:18300:" + chatAddr
+
+type config struct {
+	Domain     string
+	SSHHost    string
+	Identity   string
+	Code       string
+	SessionKey string
+}
+
+var hostPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
+var phoneCodePattern = regexp.MustCompile(`^[0-9]{8}$`)
+
+func readConfig() (config, error) {
+	var c config
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return c, err
+	}
+	return loadConfig(filepath.Join(dir, "Inkling Studio", "remote-host.json"))
+}
+
+func loadConfig(path string) (config, error) {
+	var c config
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return c, fmt.Errorf("prepare the laptop with remote/prepare.py: %w", err)
+	}
+	if err = json.Unmarshal(raw, &c); err != nil {
+		return c, err
+	}
+	if !hostPattern.MatchString(c.Domain) || !hostPattern.MatchString(c.SSHHost) || !filepath.IsAbs(c.Identity) {
+		return c, errors.New("invalid remote-host configuration")
+	}
+	if c.SessionKey == "" && len(c.Code) >= 24 {
+		n, err := rand.Int(rand.Reader, big.NewInt(100000000))
+		if err != nil {
+			return c, err
+		}
+		c.Code = fmt.Sprintf("%08d", n)
+		c.SessionKey = rand.Text()
+		file, err := os.CreateTemp(filepath.Dir(path), ".remote-host-*.tmp")
+		if err != nil {
+			return c, err
+		}
+		defer os.Remove(file.Name())
+		err = json.NewEncoder(file).Encode(c)
+		closeErr := file.Close()
+		if err = errors.Join(err, closeErr); err != nil {
+			return c, err
+		}
+		if err = os.Rename(file.Name(), path); err != nil {
+			return c, err
+		}
+	}
+	if !phoneCodePattern.MatchString(c.Code) || len(c.SessionKey) < 24 {
+		return c, errors.New("invalid phone credentials")
+	}
+	return c, nil
+}
+
+var setupPage = template.Must(template.New("setup").Parse(`<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inkling Remote setup</title>
+</head><body><main><h1>Inkling Remote</h1>
+{{if .Connect}}<p>SSH connection mode is enabled. Once the VPS is configured, open <strong>https://{{.Domain}}</strong> on your phone.</p>
+{{else}}<p>Local preview is running. The planned phone address is <strong>{{.Domain}}</strong>. The SSH tunnel is off.</p>{{end}}
+<p><a href="http://127.0.0.1:8300/">Open chat on this laptop</a></p>
+<details><summary>Show phone sign-in code</summary><p><code>{{.Code}}</code></p></details>
+<p>After deployment, open the phone address in Android Chrome and choose Add to Home screen → Install.</p>
+</main></body></html>`))
+
+func tunnel(ctx context.Context, c config) {
+	for ctx.Err() == nil {
+		cmd := exec.CommandContext(ctx, "ssh", "-F", "none", "-nNT", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+			"-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
+			"-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-i", c.Identity,
+			"-R", forward, "inkling-tunnel@"+c.SSHHost)
+		cmd.Stderr = os.Stderr
+		err := runSSH(cmd)
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("SSH tunnel closed (%v), reconnecting in 10 seconds", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+func run(ctx context.Context, connect bool, restore io.Reader) error {
+	setupListener, err := net.Listen("tcp4", setupAddr)
+	if err != nil {
+		return err
+	}
+	defer setupListener.Close()
+	c, err := readConfig()
+	if err != nil {
+		return err
+	}
+	root, err := backend.FindProjectRoot()
+	if err != nil {
+		return err
+	}
+	if err := os.Setenv("INKLING_HOST", backend.DefaultHost); err != nil {
+		return err
+	}
+	chatListener, err := net.Listen("tcp4", chatAddr)
+	if err != nil {
+		return err
+	}
+	defer chatListener.Close()
+	setup := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != setupAddr || r.URL.Path != "/" || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("X-Inkling-Remote", "setup")
+		if connect {
+			w.Header().Set("X-Inkling-Mode", "tunnel")
+		} else {
+			w.Header().Set("X-Inkling-Mode", "local")
+		}
+		_ = setupPage.Execute(w, struct {
+			Domain, Code string
+			Connect      bool
+		}{c.Domain, c.Code, connect})
+	})
+	model := laptopModel{backend.NewSupervisor(root, backend.DefaultURL)}
+	chat := newChat(ctx, model.generate)
+	if restore != nil {
+		var saved chatView
+		if err := json.NewDecoder(io.LimitReader(restore, 32<<20)).Decode(&saved); err != nil {
+			return fmt.Errorf("restore phone conversation: %w", err)
+		}
+		if saved.Busy || len(saved.Turns) > maxTurns {
+			return errors.New("cannot restore an active or oversized conversation")
+		}
+		chat.view.Turns, chat.view.Problem, chat.view.Retry = saved.Turns, saved.Problem, saved.Retry
+	}
+	auth := &phoneAuth{code: c.Code, sessionKey: c.SessionKey}
+	local, public := privateApp(chatAddr, auth, false, chat), privateApp(c.Domain, auth, true, chat)
+	phone := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == chatAddr {
+			local.ServeHTTP(w, r)
+			return
+		}
+		public.ServeHTTP(w, r)
+	})
+	serve := func(h http.Handler) *http.Server {
+		return &http.Server{Handler: h, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}
+	}
+	setupServer, chatServer := serve(setup), serve(phone)
+	defer setupServer.Close()
+	defer chatServer.Close()
+	result := make(chan error, 2)
+	go func() { result <- setupServer.Serve(setupListener) }()
+	go func() { result <- chatServer.Serve(chatListener) }()
+	if connect {
+		go tunnel(ctx, c)
+	}
+	log.Printf("Inkling Remote setup at http://%s (SSH enabled: %t)", setupAddr, connect)
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-result:
+		return err
+	}
+}
+
+func main() {
+	connect := flag.Bool("connect", false, "enable the outbound tunnel to the configured VPS")
+	restore := flag.Bool("restore-chat", false, "read an idle conversation from standard input at startup")
+	flag.Parse()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	var input io.Reader
+	if *restore {
+		input = os.Stdin
+	}
+	if err := run(ctx, *connect, input); err != nil {
+		log.Fatal(err)
+	}
+}

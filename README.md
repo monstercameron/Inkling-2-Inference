@@ -80,6 +80,21 @@ To create Start Menu and Desktop shortcuts (with custom icon) for quick taskbar 
 
 ---
 
+## Android chat from another network
+
+For home Wi-Fi, a configured Inkling Remote host can also run **Start Inkling Mobile LAN.cmd**. Install the laptop's public Inkling LAN development CA in Android’s CA certificate settings, verifying its SHA-256 fingerprint against the launcher output or transferring the certificate directly from the laptop. Open the HTTPS address printed by the launcher (port 8444), sign in with the phone code from the laptop setup page, and use Chrome’s **Add to Home screen → Install**. In the chat, tap **Microphone** to dictate a draft or **Wake word** to listen for “Computer” followed by a request. Allow microphone access and keep the chat open while listening.
+
+Inkling Remote serves an Android Chrome home-screen chat app. Your Windows laptop runs inference and keeps the latest 20 exchanges in memory. Your Linux VPS provides the public HTTPS address through a restricted outbound SSH tunnel from the laptop.
+
+1. From the repo root run `.\.venv\Scripts\python.exe remote\prepare.py --domain chat.example.com --ssh-host vps.example.com` with your own hostnames. This generates a dedicated SSH key, phone code, and public deployment bundle locally.
+2. Run **Start Inkling Remote.cmd** for a loopback preview. Open the laptop setup page at `http://127.0.0.1:8299/` for the chat link and phone sign-in code. The default mode leaves the tunnel off.
+3. When ready to publish, follow the generated **bin/inkling-vps/README.md** to configure SSH, DNS, and HTTPS on your VPS. Then stop the preview and run `& '.\Start Inkling Remote.cmd' --connect` from PowerShell. The connector checks the VPS host key and reconnects after network interruptions.
+4. On Android, open your HTTPS hostname in Chrome, sign in with the phone code and choose **⋮ → Add to Home screen → Install**. Replies continue on the laptop if the phone disconnects.
+
+Use `--connect --enable-startup` after deployment to reconnect after Windows sign-in. Use `--disable-startup` to remove the startup entry. Ending `inkling-remote.exe` in Task Manager closes the tunnel. Remote chat starts or reuses the inference backend when you send a message.
+
+To rebuild or test from the repository root, run `go build -trimpath -o ./bin/inkling-remote.exe ./remote` or `go test ./remote`. Stop the remote executable before replacing it on Windows.
+
 ## LAN Access
 
 By default, Inkling Studio listens on all network interfaces so phones, tablets, and other machines on your trusted private LAN can connect:

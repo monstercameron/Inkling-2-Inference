@@ -1,0 +1,14 @@
+# Add inside the dedicated HTTPS server block for {{PHONE_HOST}}.
+location ~ ^/api/voice/(wake|stt/realtime)$ {
+    proxy_pass http://127.0.0.1:18300;
+    proxy_http_version 1.1;
+    proxy_set_header Host {{PHONE_HOST}};
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}
+location / {
+    proxy_pass http://127.0.0.1:18300;
+    proxy_set_header Host {{PHONE_HOST}};
+    proxy_set_header X-Forwarded-Proto https;
+    client_max_body_size 64k;
+}

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#102c30"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/app.css"><title>Sign in to Inkling</title>
+</head><body>
+<header><div class="mast"><img src="/icon-192.png" width="42" height="42" alt=""><div><h1>Inkling</h1><span>Remote chat</span></div></div></header>
+<main><section class="empty"><h2>Sign in.</h2><p>Enter the 8-digit code from your laptop.</p></section>
+<form method="post" action="/login"><label for="code">Phone sign-in code</label>
+<p><input id="code" name="code" type="password" inputmode="numeric" pattern="[0-9]{8}" minlength="8" maxlength="8" required autocomplete="current-password" enterkeyhint="go"></p>
+{{if .}}<p role="alert">{{.}}</p>{{end}}<button class="send">Sign in</button></form></main>
+</body></html>
