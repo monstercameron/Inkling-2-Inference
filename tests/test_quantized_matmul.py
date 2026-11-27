@@ -149,14 +149,36 @@ class QuantizedMatmulTest(unittest.TestCase):
                 rel_err = (out_prefill.float() - expected_prefill.float()).norm() / expected_prefill.float().norm()
                 self.assertLess(rel_err.item(), tol, f"{kind} M=4 rel_err={rel_err.item():.4f}")
 
-                # Grouped Tensor-Core prefill path (M >= 16)
+                # Grouped Tensor-Core prefill path (M >= 16, native W4A4 / W8A8 tl.dot_scaled)
                 x_big = torch.randn((32, H), device="cuda", dtype=torch.bfloat16) * 0.5
                 idx_big = torch.randint(0, E, (32, 2), device="cuda", dtype=torch.long)
                 rw_big = torch.softmax(torch.randn((32, 2), device="cuda"), dim=-1).to(torch.bfloat16)
                 out_big = mod(x_big, idx_big, rw_big)
                 expected_big = ref(x_big, idx_big, rw_big)
                 rel_err_big = (out_big.float() - expected_big.float()).norm() / expected_big.float().norm()
-                self.assertLess(rel_err_big.item(), 0.02, f"{kind} M=32 grouped rel_err={rel_err_big.item():.4f}")
+                self.assertLess(rel_err_big.item(), tol, f"{kind} M=32 grouped rel_err={rel_err_big.item():.4f}")
+
+                # Also verify exact match against per-expert cuBLASLt scaled_mm W4A4/W8A8 reference!
+                ref_q = torch.zeros_like(x_big, dtype=torch.float32)
+                for e_id in range(E):
+                    toks, slots = torch.where(idx_big == e_id)
+                    if toks.numel() == 0:
+                        continue
+                    if kind == "nvfp4":
+                        xq, xs, xg = quantize_nvfp4_activations(x_big[toks])
+                        gu = nvfp4_scaled_mm(xq, xs, xg, mod.w13_weight[e_id], mod.w13_scale[e_id], mod.w13_factor[e_id], output_dtype=torch.bfloat16)
+                        act = mod._apply_gate(gu)
+                        aq, as_, ag = quantize_nvfp4_activations(act)
+                        o = nvfp4_scaled_mm(aq, as_, ag, mod.w2_weight[e_id], mod.w2_scale[e_id], mod.w2_factor[e_id], output_dtype=torch.bfloat16)
+                    else:
+                        xq, xs = quantize_mxfp8_activations(x_big[toks])
+                        gu = mxfp8_scaled_mm(xq, xs, mod.w13_weight[e_id], mod.w13_scale[e_id], output_dtype=torch.bfloat16)
+                        act = mod._apply_gate(gu)
+                        aq, as_ = quantize_mxfp8_activations(act)
+                        o = mxfp8_scaled_mm(aq, as_, mod.w2_weight[e_id], mod.w2_scale[e_id], output_dtype=torch.bfloat16)
+                    ref_q.index_add_(0, toks, o.float() * rw_big[toks, slots, None].float())
+                rel_err_q = (out_big.float() - ref_q).norm() / ref_q.norm()
+                self.assertLess(rel_err_q.item(), 0.015, f"{kind} M=32 grouped vs scaled_mm rel_err={rel_err_q.item():.4f}")
 
     def test_fused_decode_attention_matches_eager_reference(self):
         from transformers.models.inkling2_loop.modeling_inkling2_loop import eager_attention_forward
@@ -186,6 +208,14 @@ class QuantizedMatmulTest(unittest.TestCase):
             q, k, v, rel_logits, rel_dist, sinks, gate, scaling, num_heads // num_kv_heads, rel_extent
         )
         torch.testing.assert_close(actual.float(), ref_out.float(), rtol=0.01, atol=0.01)
+
+        # Also verify CUDA-Graph-safe GQA-3 Split-KV static decode attention (both full and sliding ring).
+        from inkling_server.attention import decode_attention_gated_static
+        pos_gpu = torch.tensor([[kv_len - 1]], device="cuda", dtype=torch.long)
+        actual_static = decode_attention_gated_static(
+            q, k, v, rel_logits, pos_gpu, sinks, gate, scaling, num_heads // num_kv_heads, rel_extent, 0,
+        )
+        torch.testing.assert_close(actual_static.float(), ref_out.float(), rtol=0.01, atol=0.01)
 
     def test_fused_prefill_attention_matches_eager_reference(self):
         from transformers.models.inkling2_loop.modeling_inkling2_loop import eager_attention_forward
@@ -275,8 +305,9 @@ class QuantizedMatmulTest(unittest.TestCase):
                     exp.register_buffer("w13_scale", swizzle_block_scales_32_4_4(torch.full((E, 2 * I, H // 32), 125, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)), persistent=False)
                     exp.register_buffer("w2_weight", (torch.randn((E, H, I), device="cuda") * 0.2).to(torch.float8_e4m3fn), persistent=False)
                     exp.register_buffer("w2_scale", swizzle_block_scales_32_4_4(torch.full((E, H, I // 32), 125, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)), persistent=False)
+        from inkling_server.loop_opt import install_fused_loop
         for install in (install_quantized_experts, install_fused_attention, install_fused_norms, install_short_convolutions,
-                        install_attention_residuals, install_message_gates, install_clipping):
+                        install_attention_residuals, install_message_gates, install_clipping, install_fused_loop):
             install(model)
 
         # Prompt longer than sliding_window=8 to exercise ring-buffer wraparound!

@@ -27,6 +27,25 @@ class MessageGateTest(unittest.TestCase):
                                           gate.forget_gate_proj.weight, gate.message_gate_proj.weight)
                     torch.testing.assert_close(actual, expected, rtol=0.0002, atol=0.00002)
 
+    def test_prefill_matches_reference_with_strided_messages(self):
+        from inkling_server.message_gate import message_gate_prefill
+        torch.manual_seed(99)
+        config = Inkling2LoopTextConfig(hidden_size=256, loop_gate_rank=64)
+        gate = Inkling2LoopMessageGate(config).cuda().eval()
+        with torch.no_grad():
+            for parameter in gate.parameters():
+                parameter.normal_(0, 0.08)
+        gate.down_proj.to(torch.bfloat16)
+        with torch.inference_mode():
+            hidden = torch.randn(1, 73, 256, device="cuda", dtype=torch.float32)
+            # Exercise non-contiguous strided slice as produced by messages.unbind(-2)
+            stacked = torch.randn(1, 73, 4, 256, device="cuda", dtype=torch.float32)
+            msg = stacked.unbind(-2)[2]
+            expected = gate(hidden, msg)
+            actual = message_gate_prefill(hidden, msg, gate.down_proj.weight,
+                                          gate.forget_gate_proj.weight, gate.message_gate_proj.weight)
+            torch.testing.assert_close(actual, expected, rtol=5e-3, atol=5e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

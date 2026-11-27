@@ -23,9 +23,11 @@ from .clipping import install_clipping
 from .norms import install_fused_norms
 from .message_gate import install_message_gates
 from .residual import install_attention_residuals
+from .loop_opt import install_fused_loop
 from .weights import load_checkpoint, resolve_checkpoint_files
 from .tool_protocol import normalize_message, openai_tool_calls
 from .compaction import compaction_plan, message_hashes
+from .sampling import FastTokenSampler, IncrementalTokenDecoder
 from .structured import build_tokenizer_data, make_enforcer, validate_output
 
 
@@ -101,6 +103,21 @@ def _download_image_bytes(url: str, *, max_bytes: int = MAX_IMAGE_BYTES) -> byte
     raise ValueError("Image URL exceeded the maximum number of redirects.")
 
 
+_CACHED_DEDICATED_VRAM_BYTES: int | None = None
+
+
+def _query_dedicated_vram_bytes() -> int:
+    global _CACHED_DEDICATED_VRAM_BYTES
+    if _CACHED_DEDICATED_VRAM_BYTES is not None:
+        return _CACHED_DEDICATED_VRAM_BYTES
+    result = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", "0"],
+        capture_output=True, text=True, check=True,
+    )
+    _CACHED_DEDICATED_VRAM_BYTES = int(result.stdout.strip()) * 1024 * 1024
+    return _CACHED_DEDICATED_VRAM_BYTES
+
+
 class InklingEngine:
     def __init__(self, settings):
         self.settings = settings
@@ -115,13 +132,11 @@ class InklingEngine:
         self._active_image_cache = None
         self._compaction_depth = 0
         self._decode_runner = None
+        self._sampler: FastTokenSampler | None = None
+        self._special_tokens_cache: tuple[int, int, int, int, int, frozenset[int]] | None = None
 
     def _configure_memory(self, fraction):
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", "0"],
-            capture_output=True, text=True, check=True,
-        )
-        dedicated_bytes = int(result.stdout.strip()) * 1024 * 1024
+        dedicated_bytes = _query_dedicated_vram_bytes()
         self.dedicated_bytes = dedicated_bytes
         cuda_total = torch.cuda.mem_get_info()[1]
         limit = int(dedicated_bytes * fraction)
@@ -172,27 +187,152 @@ class InklingEngine:
             install_attention_residuals(self.model)
             install_message_gates(self.model)
             install_clipping(self.model)
+            install_fused_loop(self.model)
             self._decode_runner = StaticDecodeRunner(self.model) if hasattr(self.model, "config") else None
+            self._sampler = FastTokenSampler("cuda") if torch.cuda.is_available() else FastTokenSampler("cpu")
+            self._cache_special_tokens()
             if self._decode_runner is not None:
                 if cancel is not None and cancel.is_set():
                     raise ModelLoadCancelled("Model loading was cancelled.")
                 report("Capturing CUDA graph", 0.99)
                 with torch.inference_mode():
                     self._decode_runner.warmup(self.settings.context_length)
-                    # Pre-compile Triton prefill kernels (short BM=16 & long BM=32 + FlashAttention prefill).
+                    # Pre-compile Triton prefill kernels across all MoE tile sizes (BM=32/64/128) & attention tiles.
                     for warm_len in (16, 65):
                         warm_ids = torch.zeros((1, warm_len), dtype=torch.long, device="cuda")
                         self.model(input_ids=warm_ids, use_cache=False, logits_to_keep=1)
+                    self._warmup_large_prefill_tiles()
+                    # Pre-compile fast Triton sampling kernels + Jinja chat template so the first request has zero JIT stall.
+                    if self._decode_runner.logits_gpu is not None:
+                        sample_logits = self._decode_runner.logits_gpu[0, -1].clone()
+                        sample_logits[0] = 20.0
+                        self._sampler.sample(sample_logits, 0.0, 1.0)
+                        self._sampler.sample(sample_logits, 1.0, 1.0)
+                        self._sampler.sample(sample_logits, 0.8, 0.9)
+                        del sample_logits
+                    try:
+                        self.processor.apply_chat_template(
+                            [{"role": "user", "content": "hi"}],
+                            tokenize=True, add_generation_prompt=True,
+                            reasoning_effort="none", return_tensors="pt", return_dict=True,
+                        )
+                    except Exception:
+                        pass
                     torch.cuda.synchronize()
             report("Finishing model setup", 1)
         except Exception:
             self.unload()
             raise
 
+    def _warmup_large_prefill_tiles(self):
+        """Pre-compile BM=64/128 grouped MoE kernels and BKV=64 full-attention kernel with tiny dummy buffers."""
+        from .attention import prefill_attention_relbias
+        from .quantization import (
+            _mxfp8_grouped_dot_scaled_kernel,
+            _nvfp4_grouped_dot_scaled_kernel,
+            _routing_tiles,
+        )
+        cfg = getattr(self.model, "config", None)
+        if cfg is None or not hasattr(self.model, "model") or not hasattr(self.model.model, "layers"):
+            return
+        H = cfg.hidden_size
+        I = cfg.moe_intermediate_size
+        E = cfg.n_routed_experts
+        top_k = cfg.num_experts_per_tok
+        e_pad = 1 << (E - 1).bit_length()
+        nv_layer = next((l.mlp.experts for l in self.model.model.layers if getattr(l.mlp.experts, "quant_format", None) == "nvfp4"), None)
+        mx_layer = next((l.mlp.experts for l in self.model.model.layers if getattr(l.mlp.experts, "quant_format", None) == "mxfp8"), None)
+        idx = torch.zeros((16, top_k), dtype=torch.long, device="cuda")
+        if nv_layer is not None:
+            xq = torch.zeros((16, H // 2), dtype=torch.uint8, device="cuda")
+            xs = torch.zeros((16, H // 16), dtype=torch.float8_e4m3fn, device="cuda")
+            xg = torch.ones((16,), dtype=torch.float32, device="cuda")
+            gu = torch.empty((16 * top_k, 2 * I), dtype=torch.bfloat16, device="cuda")
+            aq = torch.zeros((16 * top_k, I // 2), dtype=torch.uint8, device="cuda")
+            as_ = torch.zeros((16 * top_k, I // 16), dtype=torch.float8_e4m3fn, device="cuda")
+            ag = torch.ones((16 * top_k,), dtype=torch.float32, device="cuda")
+            slots = torch.empty((16 * top_k, H), dtype=torch.bfloat16, device="cuda")
+            for bm in (64, 128):
+                bn = min(128, H, 2 * I)
+                bk1 = 256 if H % 256 == 0 else 128
+                bk2 = 256 if I % 256 == 0 else 128
+                order, tc, ss, se, mt = _routing_tiles(idx, E, bm)
+                _nvfp4_grouped_dot_scaled_kernel[((2 * I) // bn, mt)](
+                    xq, xs, xg, nv_layer.w13_weight.view(torch.uint8), nv_layer.w13_scale, nv_layer.w13_factor,
+                    tc, ss, se, order, gu, N=2 * I, K=H, E=E, E_PAD=e_pad,
+                    S_STRIDE=nv_layer.w13_scale.shape[1], C_TILES=((H // 16) + 3) // 4,
+                    GATHER_A=True, TOP_K=top_k, SCATTER_OUT=False, BM=bm, BN=bn, BK=bk1, num_warps=4, num_stages=2,
+                )
+                _nvfp4_grouped_dot_scaled_kernel[(H // bn, mt)](
+                    aq, as_, ag, nv_layer.w2_weight.view(torch.uint8), nv_layer.w2_scale, nv_layer.w2_factor,
+                    tc, ss, se, order, slots, N=H, K=I, E=E, E_PAD=e_pad,
+                    S_STRIDE=nv_layer.w2_scale.shape[1], C_TILES=((I // 16) + 3) // 4,
+                    GATHER_A=False, TOP_K=top_k, SCATTER_OUT=True, BM=bm, BN=bn, BK=bk2, num_warps=4, num_stages=2,
+                )
+        if mx_layer is not None:
+            xq = torch.zeros((16, H), dtype=torch.float8_e4m3fn, device="cuda")
+            xs = torch.full((16, H // 32), 127, dtype=torch.uint8, device="cuda")
+            gu = torch.empty((16 * top_k, 2 * I), dtype=torch.bfloat16, device="cuda")
+            aq = torch.zeros((16 * top_k, I), dtype=torch.float8_e4m3fn, device="cuda")
+            as_ = torch.full((16 * top_k, I // 32), 127, dtype=torch.uint8, device="cuda")
+            slots = torch.empty((16 * top_k, H), dtype=torch.bfloat16, device="cuda")
+            for bm, bn in ((64, 128), (128, 64)):
+                bn = min(bn, H, 2 * I)
+                order, tc, ss, se, mt = _routing_tiles(idx, E, bm)
+                _mxfp8_grouped_dot_scaled_kernel[((2 * I) // bn, mt)](
+                    xq, xs, mx_layer.w13_weight, mx_layer.w13_scale.view(torch.uint8),
+                    tc, ss, se, order, gu, N=2 * I, K=H, E=E, E_PAD=e_pad,
+                    S_STRIDE=mx_layer.w13_scale.shape[1], C_TILES=((H // 32) + 3) // 4,
+                    GATHER_A=True, TOP_K=top_k, SCATTER_OUT=False, BM=bm, BN=bn, BK=128, num_warps=4, num_stages=2,
+                )
+                _mxfp8_grouped_dot_scaled_kernel[(H // bn, mt)](
+                    aq, as_, mx_layer.w2_weight, mx_layer.w2_scale.view(torch.uint8),
+                    tc, ss, se, order, slots, N=H, K=I, E=E, E_PAD=e_pad,
+                    S_STRIDE=mx_layer.w2_scale.shape[1], C_TILES=((I // 32) + 3) // 4,
+                    GATHER_A=False, TOP_K=top_k, SCATTER_OUT=True, BM=bm, BN=bn, BK=128, num_warps=4, num_stages=2,
+                )
+        # Pre-compile BKV=64 full-attention prefill kernel (used when kv_len >= 4096).
+        nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+        q = torch.zeros((1, nh, 32, hd), dtype=torch.bfloat16, device="cuda")
+        k = torch.zeros((1, nkv, 64, hd), dtype=torch.bfloat16, device="cuda")
+        v = torch.zeros((1, nkv, 64, hd), dtype=torch.bfloat16, device="cuda")
+        rs = torch.zeros((1, 32, nh, cfg.d_rel), dtype=torch.bfloat16, device="cuda")
+        rp = torch.zeros((cfg.d_rel, cfg.rel_extent), dtype=torch.bfloat16, device="cuda")
+        sk = torch.zeros((1, 32, nh), dtype=torch.bfloat16, device="cuda")
+        gt = torch.zeros((1, 32, nh * hd), dtype=torch.bfloat16, device="cuda")
+        prefill_attention_relbias(
+            q, k, v, rs, rp, sk, gt, hd ** -0.5, nh // nkv, cfg.rel_extent, 0,
+            block_q=32, block_kv=64, num_warps=4, num_stages=2,
+        )
+
+    def _cache_special_tokens(self):
+        if self.tokenizer is None:
+            self._special_tokens_cache = None
+            return None
+        tok = self.tokenizer
+        cached = (
+            id(tok),
+            tok.convert_tokens_to_ids("<|content_model_end_sampling|>"),
+            tok.convert_tokens_to_ids("<|content_thinking|>"),
+            tok.convert_tokens_to_ids("<|content_text|>"),
+            tok.convert_tokens_to_ids("<|end_message|>"),
+            frozenset(tok.all_special_ids),
+        )
+        self._special_tokens_cache = cached
+        return cached
+
+    def _get_special_tokens(self):
+        cached = self._special_tokens_cache
+        if cached is not None and cached[0] == id(self.tokenizer):
+            return cached[1:]
+        return self._cache_special_tokens()[1:]
+
     def unload(self):
         if self._decode_runner is not None:
             self._decode_runner.clear()
             self._decode_runner = None
+        self._sampler = None
+        self._special_tokens_cache = None
         self.model = None
         self.vision = None
         self.processor = None
@@ -356,11 +496,7 @@ class InklingEngine:
         if prompt_count >= self.settings.context_length:
             raise ValueError("The prompt exceeds the configured context length.")
         limit = min(options["max_tokens"], self.settings.context_length - prompt_count)
-        eos = self.tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>")
-        thinking = self.tokenizer.convert_tokens_to_ids("<|content_thinking|>")
-        text_marker = self.tokenizer.convert_tokens_to_ids("<|content_text|>")
-        end_message = self.tokenizer.convert_tokens_to_ids("<|end_message|>")
-        all_special = set(self.tokenizer.all_special_ids)
+        eos, thinking, text_marker, end_message, all_special = self._get_special_tokens()
         cache = None
         image_embeds = None
         if "pixel_values" in encoded:
@@ -371,8 +507,9 @@ class InklingEngine:
             if int(mask.sum().item()) != features.numel():
                 raise ValueError("Image token count does not match vision features.")
             image_embeds = image_embeds.masked_scatter(mask, features.to(image_embeds.dtype))
-        # Adaptive prefill chunk size: 1024 maximizes MoE Tensor-Core batching with O(1)-memory FlashAttention prefill.
-        prefill_chunk = 1024 if prompt_count <= 32768 else 512
+        # Adaptive prefill chunk size: 4096 maximizes native NVFP4/MXFP8 Tensor-Core MoE throughput
+        # while keeping peak scratch memory well within budget across long contexts.
+        prefill_chunk = 4096 if prompt_count <= 32768 else 2048
         prefill_started = time.perf_counter()
         output = None
         for start in range(0, prompt_count, prefill_chunk):
@@ -388,133 +525,118 @@ class InklingEngine:
         prefill_seconds = time.perf_counter() - prefill_started
         del image_embeds
         use_graph = self._decode_runner is not None and cache is not None and tokens.is_cuda
-        if use_graph:
-            self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
-            cache = None
+        graph_prepared = False
         generated = []
-        thinking_generated = []
         enforcer = None
         response_tokens = []
-        emitted_length = 0
-        emitted_thinking_length = 0
         stops = options.get("stop", [])
-        def flush_thinking(final=False):
-            nonlocal emitted_thinking_length
-            if not thinking_generated:
-                return
-            decoded = self.tokenizer.decode(thinking_generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            end = len(decoded) if final else decoded.rfind(" ") + 1
-            while end > emitted_thinking_length and decoded[end - 1] == "\ufffd":
-                end -= 1
-            if end > emitted_thinking_length:
-                if emit_reasoning is not None:
-                    emit_reasoning(decoded[emitted_thinking_length:end])
-                emitted_thinking_length = end
-        def flush_text(final=False):
-            nonlocal emitted_length
-            decoded = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            matches = [decoded.find(stop) for stop in stops if stop in decoded]
-            if matches:
-                end = min(matches)
-                if end > emitted_length:
-                    emit(decoded[emitted_length:end])
-                    emitted_length = end
-                return True
-            # Byte-pair fragments can temporarily decode to U+FFFD. Wait for a complete word.
-            end = len(decoded) if final or json_schema is not None else decoded.rfind(" ") + 1
-            if not final:
-                for stop in stops:
-                    for length in range(1, min(len(stop), len(decoded) + 1)):
-                        if decoded.endswith(stop[:length]):
-                            end = min(end, len(decoded) - length)
-            while end > emitted_length and decoded[end - 1] == "\ufffd":
-                end -= 1
-            if end > emitted_length:
-                emit(decoded[emitted_length:end])
-                emitted_length = end
-            return False
+        text_decoder = IncrementalTokenDecoder(self.tokenizer, stops=stops, hold_stops=(json_schema is None))
+        thinking_decoder = IncrementalTokenDecoder(self.tokenizer, stops=None, hold_stops=False)
+        sampler = self._sampler if self._sampler is not None else FastTokenSampler(tokens.device)
+        temperature = options["temperature"]
+        top_p = options["top_p"]
+
+        def flush_thinking():
+            chunk, _ = thinking_decoder.flush()
+            if chunk and emit_reasoning is not None:
+                emit_reasoning(chunk)
+
+        def flush_text():
+            chunk, hit = text_decoder.flush()
+            if chunk:
+                emit(chunk)
+            return hit
+
         channel = None
         finish_reason = "length"
         output_count = 0
         first_token_time = None
         rng = None
         if options.get("seed") is not None:
-            rng = torch.Generator(device="cuda").manual_seed(options["seed"])
+            rng = torch.Generator(device=tokens.device).manual_seed(options["seed"])
         decode_masks = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        next_logits = None
         for _ in range(limit):
             if cancel.is_set():
                 finish_reason = "stop"
                 break
-            logits = output.logits[0, -1].float()
+            logits = next_logits[0, -1] if next_logits is not None else output.logits[0, -1]
             if json_schema is not None and channel == "text":
+                logits_f = logits.float()
                 if enforcer is None:
                     if self._json_tokenizer_data is None:
                         self._json_tokenizer_data = build_tokenizer_data(self.tokenizer)
                     enforcer = make_enforcer(self._json_tokenizer_data, json_schema)
                 allowed = enforcer.get_allowed_tokens(generated).allowed_tokens
-                allowed = [int(token_id) for token_id in allowed if 0 <= int(token_id) < logits.numel()]
+                allowed = [int(token_id) for token_id in allowed if 0 <= int(token_id) < logits_f.numel()]
                 if eos in allowed:
                     allowed.append(end_message)
                 if not allowed:
                     raise ValueError("No valid next token is available for the requested JSON schema.")
-                indices = torch.tensor(allowed, device=logits.device, dtype=torch.long)
-                restricted = torch.full_like(logits, -torch.inf)
-                restricted[indices] = logits[indices]
+                indices = torch.tensor(allowed, device=logits_f.device, dtype=torch.long)
+                restricted = torch.full_like(logits_f, -torch.inf)
+                restricted[indices] = logits_f[indices]
                 logits = restricted
-            temperature = options["temperature"]
-            if temperature == 0:
-                token = int(torch.argmax(logits).item())
-            else:
-                scores = logits / temperature
-                if options["top_p"] < 1:
-                    sorted_scores, indices = torch.sort(scores, descending=True)
-                    probabilities = torch.softmax(sorted_scores, dim=-1)
-                    remove = torch.cumsum(probabilities, dim=-1) - probabilities >= options["top_p"]
-                    sorted_scores = sorted_scores.masked_fill(remove, -torch.inf)
-                    selected = torch.multinomial(torch.softmax(sorted_scores, dim=-1), 1, generator=rng)
-                    token = int(indices[selected].item())
-                else:
-                    token = int(torch.multinomial(torch.softmax(scores, dim=-1), 1, generator=rng).item())
+            token = sampler.sample(logits, temperature, top_p, rng)
             output_count += 1
             response_tokens.append(token)
             if first_token_time is None:
                 first_token_time = time.perf_counter() - started
-            current = torch.tensor([[token]], device="cuda", dtype=torch.long)
             if token == eos:
-                flush_thinking(final=True)
-                flush_text(final=True)
+                flush_thinking()
+                flush_text()
                 finish_reason = "stop"
                 break
+
+            is_json_end = (token == end_message and channel == "text" and json_schema is not None)
+            # Async GPU/CPU pipelining: once the static cache is ready (tokens 2+), enqueue the next
+            # CUDA Graph replay BEFORE running CPU BPE decoding and SSE emission so GPU work overlaps
+            # 100% with Python string/queue overhead. On token 1, emit first so TTFT excludes prepare().
+            launched_next = False
+            if use_graph and graph_prepared and not is_json_end and output_count < limit and not cancel.is_set():
+                next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
+                launched_next = True
+
             if token == thinking:
                 channel = "thinking"
             elif token == text_marker:
                 channel = "text"
             elif token == end_message:
                 if channel == "thinking":
-                    flush_thinking(final=True)
+                    flush_thinking()
                 elif channel == "text":
-                    flush_text(final=True)
+                    flush_text()
                     if json_schema is not None:
                         finish_reason = "stop"
                         break
                 channel = None
             elif token not in all_special and channel == "thinking":
-                thinking_generated.append(token)
-                flush_thinking()
+                chunk, _ = thinking_decoder.push(token)
+                if chunk and emit_reasoning is not None:
+                    emit_reasoning(chunk)
             elif token not in all_special and channel == "text":
                 generated.append(token)
-                if flush_text():
+                chunk, hit_stop = text_decoder.push(token)
+                if chunk:
+                    emit(chunk)
+                if hit_stop:
                     finish_reason = "stop"
                     break
-            if output_count < limit and not cancel.is_set():
+
+            if not launched_next and output_count < limit and not cancel.is_set():
                 if use_graph:
+                    if not graph_prepared:
+                        self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
+                        cache = None
+                        graph_prepared = True
                     next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
-                    output = type("_Out", (), {"logits": next_logits})()
                 else:
+                    current = torch.tensor([[token]], device="cuda", dtype=torch.long)
                     output = self.model(input_ids=current, attention_mask=decode_masks, cache=cache, use_cache=True, logits_to_keep=1)
                     cache = output.past_key_values
-        flush_thinking(final=True)
-        flush_text(final=True)
+                    next_logits = None
+        flush_thinking()
+        flush_text()
         calls = []
         if tools and finish_reason == "stop" and not cancel.is_set():
             parsed = self.processor.parse_response(response_tokens, prefix=tokens[0], tools=tools)
@@ -526,8 +648,7 @@ class InklingEngine:
             if calls:
                 finish_reason = "tool_calls"
         if json_schema is not None and finish_reason == "stop" and not calls and not cancel.is_set():
-            decoded_json = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            validate_output(decoded_json, json_schema)
+            validate_output(text_decoder.full_text(), json_schema)
         elapsed = time.perf_counter() - started
         decode_seconds = elapsed - first_token_time if first_token_time is not None else 0
         decode_tokens = max(output_count - 1, 0)
@@ -544,10 +665,7 @@ class InklingEngine:
         }
         if self._compaction_depth == 0:
             self.last_metrics = metrics
-        reasoning_text = (
-            self.tokenizer.decode(thinking_generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            if thinking_generated else ""
-        )
+        reasoning_text = thinking_decoder.full_text()
         return {
             "finish_reason": finish_reason,
             "tool_calls": calls,

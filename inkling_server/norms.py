@@ -22,9 +22,9 @@ def _rms_norm(x, weight, output, N: tl.constexpr, EPS: tl.constexpr, WEIGHTED: t
     tl.store(output + row * N + col, normalized, col < N)
 
 
-def rms_norm(x, weight, eps):
+def rms_norm(x, weight, eps, out_dtype=None):
     source = x.contiguous()
-    output = torch.empty_like(source)
+    output = torch.empty(source.shape, device=source.device, dtype=out_dtype or source.dtype)
     width = source.shape[-1]
     rows = source.numel() // width
     _rms_norm[(rows,)](source, weight if weight is not None else source, output,
@@ -35,10 +35,10 @@ def rms_norm(x, weight, eps):
 def install_fused_norms(model):
     for module in model.modules():
         if isinstance(module, Inkling2LoopRMSNorm):
-            def forward(self, hidden_states):
-                return rms_norm(hidden_states, self.weight, self.variance_epsilon)
+            def forward(self, hidden_states, out_dtype=None):
+                return rms_norm(hidden_states, self.weight, self.variance_epsilon, out_dtype=out_dtype)
             module.forward = types.MethodType(forward, module)
         elif isinstance(module, Inkling2LoopUnweightedRMSNorm):
-            def forward(self, hidden_states):
-                return rms_norm(hidden_states, None, self.eps)
+            def forward(self, hidden_states, out_dtype=None):
+                return rms_norm(hidden_states, None, self.eps, out_dtype=out_dtype)
             module.forward = types.MethodType(forward, module)

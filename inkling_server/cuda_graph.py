@@ -54,6 +54,7 @@ class StaticDecodeCache:
         self.num_slots = n_phys + (config.loop_num_passes - 1) * n_loop
 
         self.pos_gpu = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+        self._split_scratch_bufs: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self.is_sliding = []
         self.k_cache = []
         self.v_cache = []
@@ -78,35 +79,57 @@ class StaticDecodeCache:
             })
 
     def load_from_dynamic(self, dynamic_cache, prompt_len: int):
-        """Copy prefill KV and conv states from HuggingFace DynamicCache into static buffers."""
+        """Copy prefill KV and conv states from HuggingFace DynamicCache into static buffers (batched copies)."""
+        kv_dsts: list[torch.Tensor] = []
+        kv_srcs: list[torch.Tensor] = []
+        conv_dsts: list[torch.Tensor] = []
+        conv_srcs: list[torch.Tensor] = []
+        conv_zeros: list[torch.Tensor] = []
+
         for slot in range(self.num_slots):
             layer = dynamic_cache.layers[slot]
             k_src, v_src = layer.keys, layer.values
             k_dst, v_dst = self.k_cache[slot], self.v_cache[slot]
+            length = k_src.shape[2]
             if self.is_sliding[slot]:
                 # DynamicSlidingWindowLayer holds the last L = min(prompt_len, sliding_window - 1) tokens
                 # covering positions [prompt_len - L .. prompt_len - 1].
-                length = k_src.shape[2]
                 start_pos = prompt_len - length
                 first_ring = start_pos & (self.sliding_window - 1)
                 first_chunk = min(length, self.sliding_window - first_ring)
-                k_dst[:, :, first_ring:first_ring + first_chunk, :].copy_(k_src[:, :, :first_chunk, :])
-                v_dst[:, :, first_ring:first_ring + first_chunk, :].copy_(v_src[:, :, :first_chunk, :])
+                kv_dsts.append(k_dst[:, :, first_ring:first_ring + first_chunk, :])
+                kv_srcs.append(k_src[:, :, :first_chunk, :])
+                kv_dsts.append(v_dst[:, :, first_ring:first_ring + first_chunk, :])
+                kv_srcs.append(v_src[:, :, :first_chunk, :])
                 rem = length - first_chunk
                 if rem > 0:
-                    k_dst[:, :, :rem, :].copy_(k_src[:, :, first_chunk:, :])
-                    v_dst[:, :, :rem, :].copy_(v_src[:, :, first_chunk:, :])
+                    kv_dsts.append(k_dst[:, :, :rem, :])
+                    kv_srcs.append(k_src[:, :, first_chunk:, :])
+                    kv_dsts.append(v_dst[:, :, :rem, :])
+                    kv_srcs.append(v_src[:, :, first_chunk:, :])
             else:
-                length = k_src.shape[2]
-                k_dst[:, :, :length, :].copy_(k_src)
-                v_dst[:, :, :length, :].copy_(v_src)
+                kv_dsts.append(k_dst[:, :, :length, :])
+                kv_srcs.append(k_src)
+                kv_dsts.append(v_dst[:, :, :length, :])
+                kv_srcs.append(v_src)
 
             src_convs = getattr(layer, "conv_states", None) or {}
             for cidx, dst_conv in self.conv_states[slot].items():
-                if cidx in src_convs and src_convs[cidx] is not None:
-                    dst_conv.copy_(src_convs[cidx])
+                src_c = src_convs.get(cidx)
+                if src_c is not None:
+                    conv_dsts.append(dst_conv)
+                    conv_srcs.append(src_c)
                 else:
-                    dst_conv.zero_()
+                    conv_zeros.append(dst_conv)
+
+        if kv_dsts:
+            # Split contiguous slices (e.g. full-attn or non-wrapped SWA) from strided slices?
+            # Both use batched _foreach_copy_ to avoid ~288 individual kernel launches.
+            torch._foreach_copy_(kv_dsts, kv_srcs)
+        if conv_dsts:
+            torch._foreach_copy_(conv_dsts, conv_srcs)
+        if conv_zeros:
+            torch._foreach_zero_(conv_zeros)
 
     def copy_from_static(self, other: "StaticDecodeCache", current_len: int):
         """Preserve active KV and conv state when growing full-attention capacity."""
@@ -143,6 +166,19 @@ class StaticDecodeCache:
         _conv_shift_kernel[(triton.cdiv(count, 256),)](state, conv_states.contiguous(), count, 256)
         return state
 
+    def split_scratch(self, num_heads: int, head_dim: int, num_splits: int):
+        """Return reusable GPU scratch buffers for Split-KV decode attention (zero per-layer VRAM overhead)."""
+        key = (num_heads, head_dim, num_splits)
+        bufs = self._split_scratch_bufs.get(key)
+        if bufs is None:
+            bufs = (
+                torch.empty((num_heads, num_splits, head_dim), dtype=torch.float32, device=self.device),
+                torch.empty((num_heads, num_splits), dtype=torch.float32, device=self.device),
+                torch.empty((num_heads, num_splits), dtype=torch.float32, device=self.device),
+            )
+            self._split_scratch_bufs[key] = bufs
+        return bufs
+
     def is_recording_past(self, layer_idx: int) -> bool:
         return False
 
@@ -155,6 +191,8 @@ class StaticDecodeRunner:
         self.config = model.config
         self.cache: StaticDecodeCache | None = None
         self.graph: torch.cuda.CUDAGraph | None = None
+        self._step_args_gpu: torch.Tensor | None = None
+        self._step_args_cpu: torch.Tensor | None = None
         self.token_gpu: torch.Tensor | None = None
         self.logits_gpu: torch.Tensor | None = None
 
@@ -164,62 +202,90 @@ class StaticDecodeRunner:
         pos_gpu = cache.pos_gpu
         hidden_states = text.embed_tokens(self.token_gpu)
         input_dtype = hidden_states.dtype
-        block_states = hidden_states.new_zeros(1, 1, 0, hidden_states.shape[-1])
+        use_fused = bool(getattr(text.layers[0], "_fused_loop", False))
+        max_blocks = sum(1 for layer in text.layers if layer.is_block_boundary) + 1
+        block_buf = torch.empty((1, 1, max_blocks, hidden_states.shape[-1]), dtype=input_dtype, device=hidden_states.device)
+        n_blocks = 0
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         num_loop_layers = loop_end - loop_start
 
         for decoder_layer in text.layers[:loop_start]:
+            extra = {"block_buf": block_buf, "block_count": n_blocks} if use_fused else {}
             new_hidden_states = decoder_layer(
-                hidden_states, block_states,
+                hidden_states, block_buf[:, :, :n_blocks, :],
                 attention_mask=None, relative_distance=None, conv_mask=None,
-                cache=cache, position_ids=pos_gpu,
+                cache=cache, position_ids=pos_gpu, **extra,
             )
             if decoder_layer.is_block_boundary:
-                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+                if not use_fused:
+                    block_buf[:, :, n_blocks, :].copy_(hidden_states)
+                n_blocks += 1
             hidden_states = new_hidden_states
 
-        pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
-        num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+        pre_loop_hidden_states = hidden_states
+        num_pre_loop_blocks = n_blocks
 
-        for decoder_layer in text.layers[loop_start:loop_end]:
+        first_loop_layer = text.layers[loop_start]
+        prelude_attn_in = None
+        if use_fused and first_loop_layer.attention_input is not None:
+            prelude_attn_in = first_loop_layer.attention_input(block_buf[:, :, :num_pre_loop_blocks, :], pre_loop_hidden_states)
+            if len(prelude_attn_in) == 1:
+                prelude_attn_in = prelude_attn_in[0]
+
+        for idx, decoder_layer in enumerate(text.layers[loop_start:loop_end]):
+            extra = {"block_buf": block_buf, "block_count": n_blocks, "precomputed_attn_in": prelude_attn_in if idx == 0 else None} if use_fused else {}
             new_hidden_states = decoder_layer(
-                hidden_states, block_states,
+                hidden_states, block_buf[:, :, :n_blocks, :],
                 attention_mask=None, relative_distance=None, conv_mask=None,
-                cache=cache, position_ids=pos_gpu,
+                cache=cache, position_ids=pos_gpu, **extra,
             )
             if decoder_layer.is_block_boundary:
-                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+                if not use_fused:
+                    block_buf[:, :, n_blocks, :].copy_(hidden_states)
+                n_blocks += 1
             hidden_states = new_hidden_states
 
+        prev_block_buf = None
         for loop_idx in range(1, self.config.loop_num_passes):
-            previous_block_states = block_states[..., num_pre_loop_blocks + 1:, :]
+            prev_slice = block_buf[:, :, num_pre_loop_blocks + 1 : n_blocks, :]
+            if prev_block_buf is None:
+                prev_block_buf = prev_slice.clone()
+            else:
+                prev_block_buf.copy_(prev_slice)
             previous_hidden_states = hidden_states
-            hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+            hidden_states = pre_loop_hidden_states
+            n_blocks = num_pre_loop_blocks
             cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
             for loop_layer_idx, decoder_layer in enumerate(text.layers[loop_start:loop_end]):
-                messages = text.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
+                messages = text.message_input(prev_block_buf, previous_hidden_states, loop_layer_idx)
+                extra = {"block_buf": block_buf, "block_count": n_blocks, "precomputed_attn_in": prelude_attn_in if loop_layer_idx == 0 else None} if use_fused else {}
                 new_hidden_states = decoder_layer(
-                    hidden_states, block_states, messages,
+                    hidden_states, block_buf[:, :, :n_blocks, :], messages,
                     attention_mask=None, relative_distance=None, conv_mask=None,
-                    cache=cache, cache_offset=cache_offset, position_ids=pos_gpu,
+                    cache=cache, cache_offset=cache_offset, position_ids=pos_gpu, **extra,
                 )
                 if decoder_layer.is_block_boundary:
-                    block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+                    if not use_fused:
+                        block_buf[:, :, n_blocks, :].copy_(hidden_states)
+                    n_blocks += 1
                 hidden_states = new_hidden_states
 
         for decoder_layer in text.layers[loop_end:]:
+            extra = {"block_buf": block_buf, "block_count": n_blocks} if use_fused else {}
             new_hidden_states = decoder_layer(
-                hidden_states, block_states,
+                hidden_states, block_buf[:, :, :n_blocks, :],
                 attention_mask=None, relative_distance=None, conv_mask=None,
-                cache=cache, position_ids=pos_gpu,
+                cache=cache, position_ids=pos_gpu, **extra,
             )
             if decoder_layer.is_block_boundary:
-                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+                if not use_fused:
+                    block_buf[:, :, n_blocks, :].copy_(hidden_states)
+                n_blocks += 1
             hidden_states = new_hidden_states
 
-        hidden_states = text.final_input(block_states, hidden_states)[0]
+        hidden_states = text.final_input(block_buf[:, :, :n_blocks, :], hidden_states)[0]
         hidden_states = text.norm(hidden_states).to(input_dtype)
         # Match the reference: apply the final softcap to FP32 logits, not BF16.
         logits = self.model.lm_head(hidden_states).float()
@@ -231,8 +297,13 @@ class StaticDecodeRunner:
         self.graph = None
         self.logits_gpu = None
         new_cache = StaticDecodeCache(self.config, full_capacity)
+        # Pack (token_id, pos) into one contiguous 16-byte GPU buffer + pinned CPU mirror so each decode
+        # step updates both inputs with a single non-blocking H2D copy instead of two fill_() launches.
+        self._step_args_gpu = torch.zeros((2,), dtype=torch.long, device="cuda")
+        self._step_args_cpu = torch.zeros((2,), dtype=torch.long, pin_memory=True)
+        self.token_gpu = self._step_args_gpu[0:1].view(1, 1)
+        new_cache.pos_gpu = self._step_args_gpu[1:2].view(1, 1)
         self.cache = new_cache
-        self.token_gpu = torch.zeros((1, 1), dtype=torch.long, device="cuda")
 
         # Warmup on a side stream before CUDA Graph capture so Triton/cuBLAS allocations settle.
         side = torch.cuda.Stream()
@@ -250,8 +321,12 @@ class StaticDecodeRunner:
         return old_cache
 
     def warmup(self, max_context: int):
-        """Pre-capture the default CUDA Graph during model load so the first request has instant TTFT."""
-        cap = min(max_context, 4096)
+        """Pre-capture the CUDA Graph during model load so short and long prompts have instant TTFT."""
+        # Full-attention KV for 32K context is only ~1.07 GiB (8 full layers); pre-capturing 32K when
+        # ample GPU memory is free eliminates ~250-500 ms mid-request graph recapture stalls.
+        free_bytes = torch.cuda.mem_get_info()[0]
+        target = 32768 if free_bytes >= 8 * 1024**3 else (16384 if free_bytes >= 4 * 1024**3 else 4096)
+        cap = min(max_context, target)
         if self.cache is None or self.cache.full_capacity < cap:
             self._capture(cap)
 
@@ -273,13 +348,16 @@ class StaticDecodeRunner:
             old_cache = self._capture(new_cap)
             self.cache.copy_from_static(old_cache, pos)
             del old_cache
-        self.token_gpu.fill_(token_id)
-        self.cache.pos_gpu.fill_(pos)
+        self._step_args_cpu[0] = token_id
+        self._step_args_cpu[1] = pos
+        self._step_args_gpu.copy_(self._step_args_cpu, non_blocking=True)
         self.graph.replay()
         return self.logits_gpu
 
     def clear(self):
         self.graph = None
         self.cache = None
+        self._step_args_gpu = None
+        self._step_args_cpu = None
         self.token_gpu = None
         self.logits_gpu = None
