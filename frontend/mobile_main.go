@@ -923,6 +923,17 @@ func MobileApp() ui.Node {
 		}()
 	}
 
+	// addAttachments takes picked files and photos (already scaled down for
+	// the trip to the laptop) into the composer, within the image limit.
+	addAttachments := func(incoming []domain.Attachment) {
+		merged, dropped := domain.MergeAttachments(attachments.Get(), incoming)
+		attachments.Set(merged)
+		if dropped > 0 {
+			pushToast(view.ToastVM{Title: view.Msg("toast.imageLimit"),
+				Message: view.Msg("toast.imageLimitBody", view.Args{"max": domain.MaxImageAttachments, "skipped": dropped})})
+		}
+	}
+
 	return draft.Provide(promptText, view.MobileRoot(view.MobileRootProps{
 		Locale: locale,
 		App: view.MobileProps{
@@ -1037,8 +1048,10 @@ func MobileApp() ui.Node {
 					mRunner.Abort(currentID.Get())
 					mVoice.StopSpeech()
 				},
-				OnMic:    func() { mVoice.ToggleDictation(promptText.Get()) },
-				OnAttach: func() { triggerHiddenFileInput("gwc-file-picker") },
+				OnMic:        func() { mVoice.ToggleDictation(promptText.Get()) },
+				OnAttach:     func() { triggerHiddenFileInput("gwc-file-picker") },
+				OnTakePhoto:  func() { triggerHiddenFileInput(CameraInputID) },
+				OnPickPhotos: func() { triggerHiddenFileInput(PhotoInputID) },
 				OnRemoveAttach: func(id string) {
 					var kept []domain.Attachment
 					for _, a := range attachments.Get() {
@@ -1080,14 +1093,11 @@ func MobileApp() ui.Node {
 				},
 				OnLocale: func(v string) { locale.Set(v) },
 			},
-			FilePicker: filePicker(func(incoming []domain.Attachment) {
-				merged, dropped := domain.MergeAttachments(attachments.Get(), incoming)
-				attachments.Set(merged)
-				if dropped > 0 {
-					pushToast(view.ToastVM{Title: view.Msg("toast.imageLimit"),
-						Message: view.Msg("toast.imageLimitBody", view.Args{"max": domain.MaxImageAttachments, "skipped": dropped})})
-				}
-			}),
+			FilePicker: ui.Fragment(
+				filePicker(addAttachments),
+				photoPicker(PhotoInputID, false, addAttachments),
+				photoPicker(CameraInputID, true, addAttachments),
+			),
 			Toasts: toasts.Get(),
 			OnNav:  func(next string) { navigate(next, false) },
 			OnBack: func() { js.Global().Get("history").Call("back") },

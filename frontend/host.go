@@ -87,6 +87,35 @@ func filePicker(onFiles func([]domain.Attachment)) ui.Node {
 	)
 }
 
+// Hidden photo inputs for the phone's attach menu.
+const (
+	CameraInputID = "m-camera-picker" // opens the camera directly
+	PhotoInputID  = "m-photo-picker"  // opens the photo library
+)
+
+// photoPicker is a hidden image-only file input. With camera set it asks the
+// phone for the rear camera (capture="environment") instead of the gallery.
+func photoPicker(id string, camera bool, onFiles func([]domain.Attachment)) ui.Node {
+	return Input(
+		ID(id),
+		Type("file"),
+		Attr("accept", "image/*"),
+		AttrIf(camera, "capture", "environment"),
+		AttrIf(!camera, "multiple", true),
+		Attr("tabindex", "-1"),
+		Attr("aria-hidden", "true"),
+		Style(map[string]string{"display": "none"}),
+		OnChange(func(e ui.Event) {
+			el := js.Global().Get("document").Call("getElementById", id)
+			if !el.Truthy() {
+				return
+			}
+			readJSFileList(el.Get("files"), onFiles)
+			el.Set("value", "")
+		}),
+	)
+}
+
 func formatMCPJSON(servers []domain.McpServerConfig) string {
 	if len(servers) == 0 {
 		return "[]"
@@ -158,48 +187,47 @@ func scrollInfo(id string) (top, viewport float64) {
 }
 
 // turnRows lists the container's rendered transcript rows in order.
-func turnRows(containerID string) (js.Value, []js.Value) {
+func turnRows(containerID string) (js.Value, js.Value, int) {
 	el := js.Global().Get("document").Call("getElementById", containerID)
 	if !el.Truthy() {
-		return el, nil
+		return el, js.Undefined(), 0
 	}
 	list := el.Call("querySelectorAll", "[data-turn]")
-	rows := make([]js.Value, list.Length())
-	for i := range rows {
-		rows[i] = list.Index(i)
-	}
-	return el, rows
+	return el, list, list.Length()
 }
 
 // measureRows reads each rendered row's pitch: the distance to the next row,
 // or its height plus the list's row gap for the last one.
 func measureRows(containerID string) map[string]float64 {
-	_, rows := turnRows(containerID)
-	if len(rows) == 0 {
+	_, rows, count := turnRows(containerID)
+	if count == 0 {
 		return nil
 	}
 	gap := 0.0
-	if parent := rows[0].Get("parentElement"); parent.Truthy() {
+	row := rows.Index(0)
+	if parent := row.Get("parentElement"); parent.Truthy() {
 		if g := js.Global().Call("parseFloat", js.Global().Call("getComputedStyle", parent).Get("rowGap")); g.Truthy() {
 			gap = g.Float()
 		}
 	}
-	out := make(map[string]float64, len(rows))
+	out := make(map[string]float64, count)
 	var top float64
-	if len(rows) > 1 {
-		top = rows[0].Get("offsetTop").Float()
+	if count > 1 {
+		top = row.Get("offsetTop").Float()
 	}
-	for i, r := range rows {
+	for i := 0; i < count; i++ {
+		current := row
 		var pitch float64
-		if i+1 < len(rows) {
-			next := rows[i+1].Get("offsetTop").Float()
+		if i+1 < count {
+			row = rows.Index(i + 1)
+			next := row.Get("offsetTop").Float()
 			pitch = next - top
 			top = next
 		} else {
-			pitch = r.Get("offsetHeight").Float() + gap
+			pitch = current.Get("offsetHeight").Float() + gap
 		}
 		if pitch > 0 {
-			out[r.Get("dataset").Get("turn").String()] = pitch
+			out[current.Get("dataset").Get("turn").String()] = pitch
 		}
 	}
 	return out
@@ -232,21 +260,22 @@ func settled(el js.Value, fn func()) {
 // When no rendered row is on screen (a jump landed in the padding that stands
 // in for unrendered turns) it returns the zero anchor: position unknown.
 func topRow(containerID string) (anchor domain.ScrollAnchor) {
-	el, rows := turnRows(containerID)
-	if len(rows) == 0 {
+	el, rows, count := turnRows(containerID)
+	if count == 0 {
 		return domain.ScrollAnchor{}
 	}
-	settled(el, func() { anchor = topRowNow(el, rows) })
+	settled(el, func() { anchor = topRowNow(el, rows, count) })
 	return anchor
 }
 
-func topRowNow(el js.Value, rows []js.Value) domain.ScrollAnchor {
+func topRowNow(el, rows js.Value, count int) domain.ScrollAnchor {
 	if el.Get("scrollHeight").Float()-el.Get("scrollTop").Float()-el.Get("clientHeight").Float() <= 48 {
 		return domain.ScrollAnchor{AtEnd: true}
 	}
 	box := el.Call("getBoundingClientRect")
 	top, bottom := box.Get("top").Float(), box.Get("bottom").Float()
-	for _, r := range rows {
+	for i := 0; i < count; i++ {
+		r := rows.Index(i)
 		rect := r.Call("getBoundingClientRect")
 		if rect.Get("bottom").Float() > top+1 {
 			if rect.Get("top").Float() >= bottom {
@@ -260,8 +289,9 @@ func topRowNow(el js.Value, rows []js.Value) domain.ScrollAnchor {
 
 // scrollToRow puts row rowID offset px above the container's top edge.
 func scrollToRow(containerID, rowID string, offset float64) bool {
-	el, rows := turnRows(containerID)
-	for _, r := range rows {
+	el, rows, count := turnRows(containerID)
+	for i := 0; i < count; i++ {
+		r := rows.Index(i)
 		if r.Get("dataset").Get("turn").String() != rowID {
 			continue
 		}

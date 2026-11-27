@@ -474,6 +474,9 @@
     "settings.signOut": "Sign out",
     "settings.version": "Inkling Remote {version}",
     "toast.signedOut": "Signed out of your laptop",
-    "toast.chatDeleted": "Conversation deleted"
+    "toast.chatDeleted": "Conversation deleted",
+    "attach.camera": "Take photo",
+    "attach.photos": "Photo library",
+    "attach.file": "File"
   }
 }

@@ -559,3 +559,22 @@ The server-rendered remote chat is replaced by a standalone client-side app. It 
 - **Fallback:** a frame that never reports (scripts blocked) appears after 1.6 s at 440 px with its own scrolling.
 - **Known gap:** the Inkling Remote gateway's nonce-based CSP is inherited by srcdoc frames, so applet scripts (including the size report) don't run on the phone. A proper fix needs a separate frame origin; not done yet.
 - **Test:** `TestAppletBlendsAndSizesToContent` uses a full-page calculator with its own background and `min-height: 100vh`. It checks the frame fits the content (~700 px) and stays stable, there's no box, the app is transparent and in the page's color scheme, and the controls are on top.
+
+### Phone: photos from the camera or library (2026-11-27)
+- **Attach menu:** the phone composer's attach button opens a menu (WAI-ARIA, opens above the composer) with Take photo, Photo library and File.
+  - Take photo uses a hidden `accept="image/*" capture="environment"` input, which opens the rear camera on Android.
+  - Photo library uses a multi-select image input.
+  - The items run inside the tap, so the browser allows the picker.
+- **Thumbnails:** photos appear in the composer as thumbnails in a horizontally scrolling row.
+- **Downscaling (both apps):** images are prepared on the device (`prepareImage`, rules in `domain.PlanImage`). They're decoded with their EXIF orientation, so photos come out upright.
+  - Anything over 1600 px on the long side or 1.5 MB, or in a format the model may not read (HEIC/AVIF/…), is drawn to a canvas and re-encoded as JPEG at quality 0.86, with a white background for transparency.
+  - Small JPEG/PNG/WebP files and GIFs are kept as they are. Anything the browser can't decode is attached unchanged.
+  - A 4032×3024 camera photo drops from about 10 MB of base64 to a few hundred KB, which matters over cellular and under the gateway's 32 MB body limit.
+- **Test:** `internal/e2e/mobile_photos_test.go` checks the camera and library pickers opened from the menu (via Playwright's file chooser), the 3000×2000 → 1600×1067 JPEG scaling, small PNGs kept, thumbnails, and the photos going out with the message.
+
+### Phone: Enter sends (2026-11-27)
+- **The gap:** the phone composer advertised a Send key (`enterkeyhint="send"`) but had no key handling, so the key inserted a new line.
+- **Enter sends:** Enter now sends when there's text or an attachment, the laptop is reachable and nothing is running. Shift+Enter keeps a new line, and Enter while an IME is composing (`isComposing` / keyCode 229) commits the composition instead of sending.
+- **Android fallback:** some Android keyboards report their action key only as an `input` event of type `insertLineBreak`. That inserted break is removed and the message sent (`takeInsertedLineBreak`); GWC has no `beforeinput` prop.
+- **LAN proxy fix:** it no longer lets httpx request gzip on the client's behalf; it forwards the client's `Accept-Encoding` or `identity`.
+- **Test:** `internal/e2e/mobile_enter_test.go` covers Enter, Shift+Enter, IME composition, and the soft-keyboard line-break path.

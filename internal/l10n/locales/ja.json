@@ -465,6 +465,9 @@
     "settings.signOut": "サインアウト",
     "settings.version": "Inkling Remote {version}",
     "toast.signedOut": "ノートPCからサインアウトしました",
-    "toast.chatDeleted": "会話を削除しました"
+    "toast.chatDeleted": "会話を削除しました",
+    "attach.camera": "写真を撮る",
+    "attach.photos": "フォトライブラリ",
+    "attach.file": "ファイル"
   }
 }

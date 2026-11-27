@@ -474,6 +474,9 @@
     "settings.signOut": "Cerrar sesión",
     "settings.version": "Inkling Remote {version}",
     "toast.signedOut": "Sesión cerrada en tu portátil",
-    "toast.chatDeleted": "Conversación eliminada"
+    "toast.chatDeleted": "Conversación eliminada",
+    "attach.camera": "Hacer foto",
+    "attach.photos": "Galería de fotos",
+    "attach.file": "Archivo"
   }
 }

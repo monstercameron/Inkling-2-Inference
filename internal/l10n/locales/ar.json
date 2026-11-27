@@ -505,6 +505,9 @@
     "settings.signOut": "تسجيل الخروج",
     "settings.version": "Inkling Remote {version}",
     "toast.signedOut": "تم تسجيل الخروج من حاسوبك المحمول",
-    "toast.chatDeleted": "تم حذف المحادثة"
+    "toast.chatDeleted": "تم حذف المحادثة",
+    "attach.camera": "التقاط صورة",
+    "attach.photos": "مكتبة الصور",
+    "attach.file": "ملف"
   }
 }

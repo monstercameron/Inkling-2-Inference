@@ -338,17 +338,41 @@ var appletThemeTokens = map[string]string{
 // appletThemeMessage is the page's current look for applets.
 func appletThemeMessage() js.Value {
 	doc := js.Global().Get("document")
-	cs := js.Global().Call("getComputedStyle", doc.Get("documentElement"))
+	root := doc.Get("documentElement")
+	cs := js.Global().Call("getComputedStyle", root)
+	// Tokens are light-dark()/color-mix() expressions over reference tokens
+	// (tokens.css) that mean nothing inside the applet. Resolve each color
+	// through a probe element so the applet receives plain rgb() values.
+	probe := doc.Call("createElement", "span")
+	probe.Get("style").Set("display", "none")
+	root.Call("appendChild", probe)
+	defer probe.Call("remove")
+	pcs := js.Global().Call("getComputedStyle", probe)
 	vars := js.Global().Get("Object").New()
 	for name, token := range appletThemeTokens {
-		if v := strings.TrimSpace(cs.Call("getPropertyValue", token).String()); v != "" {
+		if name == "font" || name == "mono" {
+			if v := strings.TrimSpace(cs.Call("getPropertyValue", token).String()); v != "" {
+				vars.Set(name, v)
+			}
+			continue
+		}
+		probe.Get("style").Call("setProperty", "color", "var("+token+")")
+		if v := strings.TrimSpace(pcs.Get("color").String()); v != "" {
 			vars.Set(name, v)
 		}
 	}
-	scheme := "dark"
-	if strings.Contains(strings.ToLower(cs.Get("colorScheme").String()), "light") &&
-		!strings.Contains(strings.ToLower(cs.Get("colorScheme").String()), "dark") {
+	// color-scheme "light dark" means: follow the system.
+	scheme := strings.ToLower(cs.Get("colorScheme").String())
+	switch {
+	case strings.Contains(scheme, "light") && strings.Contains(scheme, "dark"):
+		scheme = "dark"
+		if mq := js.Global().Call("matchMedia", "(prefers-color-scheme: light)"); mq.Truthy() && mq.Get("matches").Bool() {
+			scheme = "light"
+		}
+	case strings.Contains(scheme, "light"):
 		scheme = "light"
+	default:
+		scheme = "dark"
 	}
 	msg := js.Global().Get("Object").New()
 	msg.Set("__inkling", true)
@@ -692,13 +716,13 @@ func readJSFileList(fileList js.Value, onDone func([]domain.Attachment)) {
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
 			isImage := strings.HasPrefix(mime, "image/") || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif"
 			if isImage {
-				dataURL, err := readFileAsDataURL(f)
+				dataURL, finalName, err := prepareImage(f, name, mime)
 				if err == nil && dataURL != "" {
 					out = append(out, domain.Attachment{
 						ID:      makeID("img"),
 						Kind:    "image",
-						Name:    name,
-						Ext:     ext,
+						Name:    finalName,
+						Ext:     strings.TrimPrefix(strings.ToLower(filepath.Ext(finalName)), "."),
 						DataURL: dataURL,
 					})
 				}
@@ -723,6 +747,47 @@ func readJSFileList(fileList js.Value, onDone func([]domain.Attachment)) {
 			onDone(out)
 		}
 	}()
+}
+
+// prepareImage reads a picked image as a data URL, scaling camera-sized
+// photos down and re-encoding them as JPEG (domain.PlanImage). Decoding uses
+// the photo's EXIF orientation, so phone pictures are upright. Anything the
+// browser cannot decode or draw is attached as it is.
+func prepareImage(file js.Value, name, mime string) (dataURL, finalName string, err error) {
+	finalName = name
+	if mime == "image/gif" || !js.Global().Get("createImageBitmap").Truthy() {
+		dataURL, err = readFileAsDataURL(file)
+		return
+	}
+	bmp, decodeErr := awaitPromise(js.Global().Call("createImageBitmap", file, map[string]any{"imageOrientation": "from-image"}))
+	if decodeErr != nil || !bmp.Truthy() {
+		dataURL, err = readFileAsDataURL(file)
+		return
+	}
+	defer bmp.Call("close")
+	plan := domain.PlanImage(bmp.Get("width").Int(), bmp.Get("height").Int(), int64(file.Get("size").Float()), mime)
+	if !plan.Reencode {
+		dataURL, err = readFileAsDataURL(file)
+		return
+	}
+	canvas := js.Global().Get("document").Call("createElement", "canvas")
+	canvas.Set("width", plan.Width)
+	canvas.Set("height", plan.Height)
+	ctx := canvas.Call("getContext", "2d")
+	if !ctx.Truthy() {
+		dataURL, err = readFileAsDataURL(file)
+		return
+	}
+	ctx.Set("fillStyle", "#ffffff") // JPEG has no alpha: transparent areas become white, not black
+	ctx.Call("fillRect", 0, 0, plan.Width, plan.Height)
+	ctx.Set("imageSmoothingQuality", "high")
+	ctx.Call("drawImage", bmp, 0, 0, plan.Width, plan.Height)
+	out := canvas.Call("toDataURL", plan.MIME, domain.ImageJPEGQuality)
+	if out.Type() != js.TypeString || !strings.HasPrefix(out.String(), "data:"+plan.MIME) {
+		dataURL, err = readFileAsDataURL(file)
+		return
+	}
+	return out.String(), domain.ReencodedName(name), nil
 }
 
 func readFileAsDataURL(file js.Value) (string, error) {

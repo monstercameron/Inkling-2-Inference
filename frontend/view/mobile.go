@@ -1,6 +1,7 @@
 package view
 
 import (
+	"strings"
 	"time"
 
 	. "github.com/monstercameron/GoWebComponents/v8/html/shorthand"
@@ -63,7 +64,9 @@ type MobileComposerVM struct {
 	OnSubmit       func()
 	OnStop         func()
 	OnMic          func()
-	OnAttach       func()
+	OnAttach       func() // any file
+	OnTakePhoto    func() // camera
+	OnPickPhotos   func() // photo library
 	OnRemoveAttach func(id string)
 }
 
@@ -349,11 +352,22 @@ func mobileComposer(p MobileComposerVM) ui.Node {
 	if p.ModelState == ModelUnloaded || p.ModelState == ModelError {
 		placeholder = tr.T("composer.placeholderAsleep")
 	}
+	shiftBreak := ui.UseRef(false) // the last Enter was Shift+Enter: keep its line break
+	sendFromKey := func(text string) {
+		if !p.Running && p.CanSend && (strings.TrimSpace(text) != "" || len(p.Attachments) > 0) {
+			p.OnSubmit()
+		}
+	}
 	return Section(ClassStr(ClassNames("m-composer", When(listening, "is-listening"))), AriaLabel(tr.T("composer.region")),
 		ui.If(len(p.Attachments) > 0, func() ui.Node {
 			return Ul(ClassStr("attachments m-attachments"), Role("list"),
 				MapKeyedComponent(p.Attachments, func(a domain.Attachment) any { return a.ID }, func(a domain.Attachment) ui.Node {
-					return Li(ClassStr("att-chip"), Icon(pick(a.Kind == "image", "image", "file")), Span(ClassStr("att-name"), a.Name),
+					isPhoto := a.Kind == "image" && a.DataURL != ""
+					return Li(ClassStr(ClassNames("att-chip", When(isPhoto, "has-thumb"))),
+						IfElse(isPhoto,
+							Img(ClassStr("att-thumb"), Src(a.DataURL), altText(""), Attr("decoding", "async")),
+							Icon(pick(a.Kind == "image", "image", "file"))),
+						Span(ClassStr("att-name"), a.Name),
 						IconButton("close", tr.T("composer.removeAttachment", Args{"name": a.Name}), func() { p.OnRemoveAttach(a.ID) }, ClassStr("icon-btn icon-btn-sm")))
 				}))
 		}),
@@ -373,11 +387,43 @@ func mobileComposer(p MobileComposerVM) ui.Node {
 					p.OnSubmit()
 				}
 			}),
-			IconButton("clip", tr.T("composer.attach"), p.OnAttach, ID("m-attach"), ClassStr("icon-btn m-icon-btn")),
+			// Attach menu: take a photo, choose from the library, or any file.
+			// Items run inside the tap, so the browser lets them open pickers.
+			ui.CreateElement(MenuButton, MenuButtonProps{
+				ID: "m-attach", Label: tr.T("composer.attach"), Icon: "plus",
+				Items: []MenuItem{
+					{Key: "camera", Icon: "camera", Label: tr.T("mobile.attach.camera"), OnSelect: p.OnTakePhoto},
+					{Key: "photos", Icon: "image", Label: tr.T("mobile.attach.photos"), OnSelect: p.OnPickPhotos},
+					{Key: "file", Icon: "file", Label: tr.T("mobile.attach.file"), OnSelect: p.OnAttach},
+				},
+			}),
 			Label(For(ComposerInputID), ClassStr("sr-only"), tr.T("composer.inputLabel")),
+			// The keyboard shows a Send key (enterkeyhint), so Enter sends;
+			// Shift+Enter (hardware keyboards) still starts a new line.
 			Textarea(ID(ComposerInputID), ClassStr("m-input m-textarea"), Attr("rows", "1"), Attr("placeholder", placeholder),
 				Attr("enterkeyhint", "send"), Attr("maxlength", "32000"), value,
-				OnInput(func(e ui.Event) { p.OnInput(e.GetValue()) })),
+				OnKeyDown(func(e ui.Event) {
+					k := keyInfo(e)
+					shiftBreak.Set(k.Key == "Enter" && k.Shift)
+					if k.Key != "Enter" || k.Composing || k.Shift || k.Alt {
+						return
+					}
+					e.PreventDefault()
+					sendFromKey(e.GetValue())
+				}),
+				OnInput(func(e ui.Event) {
+					// Some Android keyboards report their action key only as an
+					// inserted line break: take it back out and send instead.
+					if !shiftBreak.Get() {
+						if v, ok := takeInsertedLineBreak(e); ok {
+							p.OnInput(v)
+							sendFromKey(v)
+							return
+						}
+					}
+					shiftBreak.Set(false)
+					p.OnInput(e.GetValue())
+				})),
 			// Keyed by role: stop, send and mic own different handlers.
 			prompt.Action(p.Text, func(text string) ui.Node {
 				props := p

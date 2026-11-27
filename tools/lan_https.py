@@ -131,7 +131,8 @@ def start(interface, mobile=False):
             subprocess.run([sys.executable, str(ROOT / "remote" / "launch.py"), "--background"],
                            cwd=ROOT, check=True)
     url = f"https://{interface.ip}:{MOBILE_PORT if mobile else PORT}/"
-    path, marker = ("manifest.webmanifest", b"Inkling Remote") if mobile else ("v1/models", b"inkling-2-mini")
+    # The phone gateway answers its health check (signed in or not) with JSON.
+    path, marker = ("gateway/health", b'"signed_in"') if mobile else ("v1/models", b"inkling-2-mini")
 
     def ready():
         try:
@@ -204,6 +205,8 @@ async def serve_mobile(interface, tls):
         for key in forward_request:
             if key in request.headers:
                 headers[key] = request.headers[key]
+        # httpx would otherwise ask for gzip on the phone's behalf.
+        headers.setdefault("accept-encoding", "identity")
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > request_limit:
