@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Inkling Studio — Single-EXE Blackwell NVFP4 AI Studio</title>
+  <meta name="description" content="One pure-Go executable hosting custom Blackwell NVFP4/MXFP8 inference, KnowLine System-1 routing, local voice, blended live applets, and a GoWebComponents v8 UI." />
+  <link rel="icon" type="image/png" href="assets/agent-icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <img src="assets/agent-icon.png" alt="Inkling Studio icon" width="32" height="32" />
+        <span>Inkling Studio</span>
+        <span class="version-pill">v1.13.0</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#quickstart">Quick Start</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#api">API &amp; MCP</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow">Pure Go + Python · Zero Node.js · Single Executable</div>
+          <h1>Local Blackwell AI, packaged into <span class="gradient-text">one binary</span>.</h1>
+          <p class="lead">
+            <strong>InklingStudio.exe</strong> embeds the native Windows WebView2 desktop + system tray shell,
+            GoWebComponents v8 WebAssembly UI, LAN web server, and all 47 <code>inkling_server</code> Python
+            modules in-process—backed by custom NVFP4/MXFP8 Triton kernels, KnowLine System-1 routing,
+            and full local voice.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Get Started</a>
+            <a class="btn btn-ghost" href="#benchmarks">View Benchmarks</a>
+            <a class="btn btn-ghost" href="#architecture">Explore Architecture</a>
+          </div>
+          <dl class="hero-stats">
+            <div>
+              <dt>164.3 TFLOPS</dt>
+              <dd>NVFP4 SM 12.1 <code>tl.dot_scaled</code></dd>
+            </div>
+            <div>
+              <dt>3,753 tok/s</dt>
+              <dd>7.5K Real Prefill (6.03&times;)</dd>
+            </div>
+            <div>
+              <dt>39.0 tok/s</dt>
+              <dd>CUDA-Graph Decode (97.4% peak)</dd>
+            </div>
+            <div>
+              <dt>47 Modules</dt>
+              <dd>Embedded In-Process in 1 EXE</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- Pure-CSS interactive mode switcher (zero JS!) -->
+        <div class="terminal-card" aria-label="Launch modes">
+          <div class="terminal-chrome">
+            <span class="dot dot-r"></span>
+            <span class="dot dot-y"></span>
+            <span class="dot dot-g"></span>
+            <span class="terminal-title">InklingStudio.exe — Launch Modes</span>
+          </div>
+
+          <div class="css-tabs">
+            <input type="radio" name="launch-mode" id="tab-desktop" checked />
+            <label for="tab-desktop">Desktop GUI</label>
+
+            <input type="radio" name="launch-mode" id="tab-headless" />
+            <label for="tab-headless">--headless</label>
+
+            <input type="radio" name="launch-mode" id="tab-remote" />
+            <label for="tab-remote">Mobile PWA</label>
+
+            <input type="radio" name="launch-mode" id="tab-api" />
+            <label for="tab-api">OpenAI / MCP</label>
+
+            <div class="tab-panels">
+              <div class="tab-panel panel-desktop">
+<pre><code><span class="c-muted"># Build once (WASM + unified single exe)</span>
+<span class="c-accent">PS&gt;</span> go run ./tools/build -target all
+
+<span class="c-muted"># Launch native WebView2 Desktop + System Tray</span>
+<span class="c-accent">PS&gt;</span> .\bin\InklingStudio.exe
+
+<span class="c-muted"># Or start minimized in the tray</span>
+<span class="c-accent">PS&gt;</span> .\bin\InklingStudio.exe --tray-only
+
+<span class="c-ok">&#10003;</span> WebView2 UI + System Tray active
+<span class="c-ok">&#10003;</span> 47 Python modules hosted in-process (PID shared)
+<span class="c-ok">&#10003;</span> LAN GWC Web on :8298 &middot; API/MCP on :8297</code></pre>
+              </div>
+
+              <div class="tab-panel panel-headless">
+<pre><code><span class="c-muted"># Run headless without window or tray (same single exe)</span>
+<span class="c-accent">PS&gt;</span> .\bin\InklingStudio.exe --headless --addr :8298
+
+Inkling Studio (Headless &middot; single-exe in-process Python,
+47 embedded modules) listening on http://127.0.0.1:8298
+  LAN GWC Web:     http://&lt;your-lan-ip&gt;:8298
+  LAN Classic/API: http://&lt;your-lan-ip&gt;:8297
+
+<span class="c-ok">&#10003;</span> Ctrl+C triggers graceful FastAPI lifespan + CUDA unload</code></pre>
+              </div>
+
+              <div class="tab-panel panel-remote">
+<pre><code><span class="c-muted"># Prepare pairing code, SSH key &amp; VPS config</span>
+<span class="c-accent">PS&gt;</span> .\.venv\Scripts\python.exe remote\prepare.py \
+      --domain chat.example.com --ssh-host vps.example.com
+
+<span class="c-muted"># Home Wi-Fi HTTPS PWA (port 8444) or VPS tunnel</span>
+<span class="c-accent">PS&gt;</span> .\Start Inkling Mobile LAN.cmd
+<span class="c-accent">PS&gt;</span> .\Start Inkling Remote.cmd --connect
+
+<span class="c-ok">&#10003;</span> Dedicated mobile.wasm PWA + SQLite thread sync
+<span class="c-ok">&#10003;</span> 8-digit pairing + HttpOnly SameSite=Strict cookie</code></pre>
+              </div>
+
+              <div class="tab-panel panel-api">
+<pre><code><span class="c-muted"># Drop-in OpenAI /v1/chat/completions + reasoning_content</span>
+<span class="c-accent">POST</span> http://127.0.0.1:8297/v1/chat/completions
+{
+  <span class="c-key">"model"</span>: <span class="c-str">"inkling-2-mini"</span>,
+  <span class="c-key">"reasoning_effort"</span>: <span class="c-str">"medium"</span>,
+  <span class="c-key">"messages"</span>: [{<span class="c-key">"role"</span>: <span class="c-str">"user"</span>, <span class="c-key">"content"</span>: <span class="c-str">"Compute $214,205 * 1.065"</span>}]
+}
+
+<span class="c-muted"># Streamable HTTP MCP Server + KnowLine System-1</span>
+<span class="c-accent">POST</span> http://127.0.0.1:8297/mcp
+<span class="c-accent">POST</span> http://127.0.0.1:8297/v1/systemone</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Capabilities Bento -->
+    <section id="capabilities" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Full-Stack Local AI</span>
+          <h2>Everything engineered from kernel to UI</h2>
+          <p>Zero bloatware, zero Electron, zero cloud lock-in—every layer is tuned for sub-millisecond responsiveness on local hardware.</p>
+        </div>
+
+        <div class="bento">
+          <article class="card card-wide">
+            <div class="card-tag">Single-EXE Runtime</div>
+            <h3>In-Process CPython Host (<code>CGO_ENABLED=0</code>)</h3>
+            <p>
+              <code>InklingStudio.exe</code> embeds all 47 <code>inkling_server/*.py</code> modules via
+              <code>//go:embed</code> and loads <code>python312.dll</code> directly on a persistent OS-locked
+              thread using Win32 <code>LoadLibraryEx</code>. Supports desktop GUI, <code>--headless</code>,
+              <code>--tray-only</code>, <code>--smoke-test</code>, and self-hosted <code>-I -c</code> /
+              <code>-m</code> worker subcommands.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Blackwell SM 12.1</div>
+            <h3>Native NVFP4 &amp; MXFP8 Kernels</h3>
+            <p>
+              Streams checkpoints via an 8 MiB host buffer (~18.2 GiB VRAM footprint) using Triton
+              <code>tl.dot_scaled</code>, 32K pre-captured CUDA Graphs, 4-stage exact Triton nucleus sampling,
+              and O(1) incremental BPE streaming.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">KnowLine-4B System-1</div>
+            <h3>JEV Routing &amp; Async Thinking Cues</h3>
+            <p>
+              Two-head schema-driven tool router keeps complex prompts at 100% tool fidelity while pruning
+              simple queries. Async JEV cue selector picks across 12 thought types &times; 5 tones (60 unique
+              spoken openers) with zero added TTFT.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Local Voice Suite</div>
+            <h3>ASR, Wake Word &amp; Spoken Numbers</h3>
+            <p>
+              Nemotron 0.6B CUDA ASR, CPU Silero VAD wake word with barge-in ducking, and 3 TTS engines
+              (MagpieTTS ~15&times; RT, Kokoro-82M 0 VRAM, Qwen3-TTS). Conversational mode &amp; TTS spell out
+              <code>$214,205</code> as <em>&ldquo;two hundred and fourteen thousand two hundred and five dollars&rdquo;</em>.
+            </p>
+          </article>
+
+          <article class="card card-wide">
+            <div class="card-tag">Blended Chat Applets</div>
+            <h3>20 Prebuilt Widgets &amp; Live Hardware Controls</h3>
+            <p>
+              Inline calculators, timers, budget trackers, charts, and live hardware controls (Windows master
+              volume, media keys, WLED, Philips Hue, Home Assistant, <code>psutil</code> monitors) wired via
+              <code>applet_action_register</code>. Rendered borderless in chat at exact content height inside
+              <code>sandbox="allow-scripts"</code> frames with live light/dark theme sync.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Agent Tools &amp; Sync</div>
+            <h3>Exact Math, Search, Browser &amp; Memory</h3>
+            <p>
+              Code-verified <code>math_calc</code> / <code>math_equation</code> / isolated <code>math_python</code>,
+              DuckDuckGo / Tavily / Brave / SearXNG search, Playwright Edge browser panel, read-only local FS,
+              separate <code>memory</code> / <code>journal</code> / <code>notepad</code> stores, contextual reminders,
+              and SQLite thread sync.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Inkling Remote</div>
+            <h3>Standalone Mobile PWA</h3>
+            <p>
+              Dedicated <code>mobile.wasm</code> phone app with 8-digit pairing, rate-limited HttpOnly sessions,
+              LAN HTTPS &amp; VPS SSH tunnel gateway, offline reconnection backoff, dictation, and wake word.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Observability &amp; CI</div>
+            <h3>Diagnostics Ledger &amp; GitHub Actions</h3>
+            <p>
+              Structured SQLite <code>logs/diagnostics.db</code> with <code>X-Request-ID</code> correlation,
+              <code>inkling-maintenance</code> MCP recovery tools, 5-locale i18n (including Arabic RTL), and
+              automated Windows/Linux CI + Playwright E2E + SemVer release pipelines.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Measured on Blackwell SM 12.1</span>
+          <h2>Empirical Speedups Across Every Layer</h2>
+          <p>Real checkpoint measurements on RTX Spark N1X / GB10 (48 SMs, 96 GiB) from <code>devlog.md</code>.</p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-bars">
+            <h3>Optimization Multipliers</h3>
+            <div class="bar-row">
+              <div class="bar-meta"><span><code>voice_manager.status()</code> probe</span><strong>431&times; (2.586 ms &rarr; 0.006 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 100%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span><code>ModelService.stream()</code> 200-tok bridge</span><strong>131.7&times; (50.98 ms &rarr; 0.387 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 84%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>Streaming BPE decode (1,500 tokens)</span><strong>80.6&times; (257 ms &rarr; 3.19 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 74%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>FastAPI SSE <code>/v1/chat/completions</code></span><strong>35.8&times; (58.21 ms &rarr; 1.625 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 62%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>200K-vocab Triton <code>top_p=0.9</code> sampling</span><strong>21.4&times; (5.06 ms &rarr; 0.236 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 52%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>Real 7.7K-token checkpoint prefill</span><strong>6.03&times; (617 &rarr; 3,753 tok/s)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="--pct: 40%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-table-wrap">
+            <h3>Real Checkpoint Numbers</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th>Baseline</th>
+                  <th>Optimized</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>NVFP4 <code>tl.dot_scaled</code> GEMM</td>
+                  <td>52.5 TFLOPS (BF16)</td>
+                  <td><strong>164.3 TFLOPS</strong></td>
+                </tr>
+                <tr>
+                  <td>MXFP8 <code>tl.dot_scaled</code> GEMM</td>
+                  <td>52.5 TFLOPS (BF16)</td>
+                  <td><strong>87.7 TFLOPS</strong></td>
+                </tr>
+                <tr>
+                  <td>7.5K Needle Prefill</td>
+                  <td>617 tok/s</td>
+                  <td><strong>3,753 tok/s</strong></td>
+                </tr>
+                <tr>
+                  <td>16.5K Needle Prefill</td>
+                  <td>&mdash;</td>
+                  <td><strong>3,221 tok/s</strong></td>
+                </tr>
+                <tr>
+                  <td>Decode (<code>temp=0</code>)</td>
+                  <td>~35 tok/s</td>
+                  <td><strong>39.02 tok/s</strong></td>
+                </tr>
+                <tr>
+                  <td>Decode (<code>temp=0.8, top_p=0.9</code>)</td>
+                  <td>~27 tok/s</td>
+                  <td><strong>38.97 tok/s</strong></td>
+                </tr>
+                <tr>
+                  <td>Go Proxy SSE Flush</td>
+                  <td>40 ms buffered</td>
+                  <td><strong>0 ms instant</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture SVG -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">System Design</span>
+          <h2>Single-Process Go + Embedded Python Architecture</h2>
+          <p>Clean separation between pure-Go domain logic, GoWebComponents WASM views, and the in-process Python inference engine.</p>
+        </div>
+
+        <div class="arch-box">
+          <svg viewBox="0 0 960 390" role="img" aria-label="Inkling Studio single-exe architecture diagram">
+            <defs>
+              <linearGradient id="gAccent" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#a3e8df" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.08" />
+              </linearGradient>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#7dd3fc" />
+              </marker>
+            </defs>
+
+            <!-- Outer Single EXE Container -->
+            <rect x="16" y="16" width="928" height="358" rx="18" fill="url(#gAccent)" stroke="#5eead4" stroke-opacity="0.45" stroke-width="1.5" />
+            <text x="38" y="46" fill="#a3e8df" font-size="15" font-weight="700" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">InklingStudio.exe — Single Pure-Go Binary (CGO_ENABLED=0)</text>
+
+            <!-- Go Layer -->
+            <rect x="38" y="66" width="265" height="92" rx="12" fill="#0d2233" stroke="#38bdf8" stroke-opacity="0.4" />
+            <text x="56" y="94" fill="#e6f4f7" font-size="14" font-weight="700">Desktop Shell / --headless</text>
+            <text x="56" y="116" fill="#9cb8c7" font-size="12">WebView2 + Windows System Tray</text>
+            <text x="56" y="136" fill="#9cb8c7" font-size="12">or Console-Attached Headless Host</text>
+
+            <rect x="348" y="66" width="265" height="92" rx="12" fill="#0d2233" stroke="#38bdf8" stroke-opacity="0.4" />
+            <text x="366" y="94" fill="#e6f4f7" font-size="14" font-weight="700">GoWebComponents v8 WASM</text>
+            <text x="366" y="116" fill="#9cb8c7" font-size="12">Embedded app.wasm + 5-Locale i18n</text>
+            <text x="366" y="136" fill="#9cb8c7" font-size="12">Pure-Go Domain + Zero-Alloc Wake DSP</text>
+
+            <rect x="658" y="66" width="264" height="92" rx="12" fill="#0d2233" stroke="#38bdf8" stroke-opacity="0.4" />
+            <text x="676" y="94" fill="#e6f4f7" font-size="14" font-weight="700">Go Web Host &amp; SSE Proxy</text>
+            <text x="676" y="116" fill="#9cb8c7" font-size="12">LAN :8298 &middot; FlushInterval = -1</text>
+            <text x="676" y="136" fill="#9cb8c7" font-size="12">Private-LAN CSRF &amp; Origin Guards</text>
+
+            <!-- Embedded Python Layer -->
+            <rect x="38" y="198" width="884" height="154" rx="14" fill="#091926" stroke="#2dd4bf" stroke-opacity="0.5" stroke-dasharray="6 4" />
+            <text x="56" y="224" fill="#5eead4" font-size="13.5" font-weight="700" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">internal/pyhost &rarr; In-Process python312.dll (47 Embedded inkling_server/*.py Modules &middot; :8297)</text>
+
+            <rect x="56" y="242" width="198" height="90" rx="10" fill="#10293d" stroke="#5eead4" stroke-opacity="0.35" />
+            <text x="70" y="268" fill="#e6f4f7" font-size="13" font-weight="700">Blackwell Engine</text>
+            <text x="70" y="288" fill="#9cb8c7" font-size="11.5">NVFP4 / MXFP8 Triton</text>
+            <text x="70" y="306" fill="#9cb8c7" font-size="11.5">32K CUDA Graphs &middot; Vision</text>
+
+            <rect x="272" y="242" width="198" height="90" rx="10" fill="#10293d" stroke="#5eead4" stroke-opacity="0.35" />
+            <text x="286" y="268" fill="#e6f4f7" font-size="13" font-weight="700">KnowLine System-1</text>
+            <text x="286" y="288" fill="#9cb8c7" font-size="11.5">2-Head Tool Router</text>
+            <text x="286" y="306" fill="#9cb8c7" font-size="11.5">60 Async JEV Voice Cues</text>
+
+            <rect x="488" y="242" width="198" height="90" rx="10" fill="#10293d" stroke="#5eead4" stroke-opacity="0.35" />
+            <text x="502" y="268" fill="#e6f4f7" font-size="13" font-weight="700">Local Voice Suite</text>
+            <text x="502" y="288" fill="#9cb8c7" font-size="11.5">Nemotron ASR &middot; Silero VAD</text>
+            <text x="502" y="306" fill="#9cb8c7" font-size="11.5">Magpie / Kokoro / Qwen3</text>
+
+            <rect x="704" y="242" width="198" height="90" rx="10" fill="#10293d" stroke="#5eead4" stroke-opacity="0.35" />
+            <text x="718" y="268" fill="#e6f4f7" font-size="13" font-weight="700">Tools, Applets &amp; MCP</text>
+            <text x="718" y="288" fill="#9cb8c7" font-size="11.5">Math &middot; Search &middot; Browser &middot; FS</text>
+            <text x="718" y="306" fill="#9cb8c7" font-size="11.5">20 Applets &middot; SQLite Sync</text>
+
+            <!-- Arrows -->
+            <line x1="303" y1="112" x2="344" y2="112" stroke="#7dd3fc" stroke-width="1.8" marker-end="url(#arr)" />
+            <line x1="613" y1="112" x2="654" y2="112" stroke="#7dd3fc" stroke-width="1.8" marker-end="url(#arr)" />
+            <line x1="790" y1="158" x2="790" y2="194" stroke="#7dd3fc" stroke-width="1.8" marker-end="url(#arr)" />
+            <line x1="170" y1="158" x2="170" y2="194" stroke="#7dd3fc" stroke-width="1.8" marker-end="url(#arr)" />
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start & Reference -->
+    <section id="quickstart" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Up &amp; Running in Minutes</span>
+          <h2>Quick Start &amp; Reference</h2>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step">
+            <span class="step-num">01</span>
+            <h3>Install Python CUDA Runtime</h3>
+            <pre><code>python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt</code></pre>
+            <p>Place <code>thinkingmachines/Inkling-2-Mini</code> safetensors in <code>~/models/Inkling-2-Mini</code> or set <code>INKLING_MODEL_PATH</code>.</p>
+          </div>
+          <div class="step">
+            <span class="step-num">02</span>
+            <h3>Build the Unified Binary</h3>
+            <pre><code>go run ./tools/build -target all
+.\bin\InklingStudio.exe --smoke-test</code></pre>
+            <p>Compiles <code>app.wasm</code>, <code>mobile.wasm</code>, <code>bin/InklingStudio.exe</code>, and <code>bin/inkling-remote.exe</code> with <code>CGO_ENABLED=0</code>.</p>
+          </div>
+          <div class="step">
+            <span class="step-num">03</span>
+            <h3>Launch GUI or Headless</h3>
+            <pre><code>.\bin\InklingStudio.exe
+.\bin\InklingStudio.exe --headless --addr :8298</code></pre>
+            <p>One process hosts both <code>:8298</code> (Go Web UI) and <code>:8297</code> (embedded FastAPI/CUDA backend).</p>
+          </div>
+        </div>
+
+        <div id="api" class="accordions">
+          <details open>
+            <summary>REST, OpenAI <code>/v1</code>, MCP &amp; WebSocket Endpoints</summary>
+            <div class="details-body">
+              <ul>
+                <li><strong>OpenAI API</strong>: <code>POST /v1/chat/completions</code> (streaming, <code>reasoning_content</code>, tools, skills, vision, JSON schema), <code>GET /v1/models</code>, <code>POST /v1/audio/speech</code>, <code>POST /v1/audio/transcriptions</code></li>
+                <li><strong>KnowLine System-1</strong>: <code>POST /v1/systemone</code>, <code>POST /api/decision/load</code>, <code>POST /api/decision/route</code>, <code>GET /api/decision/status</code></li>
+                <li><strong>Voice &amp; Thinking Cues</strong>: <code>POST /api/voice/tts</code>, <code>POST /api/voice/stt</code>, <code>POST /api/voice/thinking-cue</code>, <code>PUT /api/voice/config</code>, <code>WS /api/voice/stt/realtime</code>, <code>WS /api/voice/wake</code></li>
+                <li><strong>MCP Server</strong>: <code>POST /mcp</code> (Streamable HTTP JSON-RPC 2.0) &middot; Maintenance stdio server: <code>python -m inkling_server.maintenance stdio</code></li>
+                <li><strong>Tools &amp; Sync</strong>: <code>/api/{search,fs,browser,memory,journal,notepad,math,stats,notify,applets,mcp}/{tools,call}</code>, <code>/api/threads/sync</code></li>
+              </ul>
+            </div>
+          </details>
+
+          <details>
+            <summary>Environment Variables &amp; Runtime Flags</summary>
+            <div class="details-body">
+              <ul>
+                <li><code>INKLING_MODEL_PATH</code> — Path to <code>Inkling-2-Mini</code> safetensors directory (default <code>~/models/Inkling-2-Mini</code>)</li>
+                <li><code>INKLING_DECISION_MODEL_PATH</code> — Path to <code>KnowLine-4B-Gen5.5</code> (default <code>~/models/KnowLine-4B-Gen5.5</code>)</li>
+                <li><code>INKLING_HOST</code> — Backend bind address (default <code>0.0.0.0</code>; set <code>127.0.0.1</code> for local-only)</li>
+                <li><code>INKLING_EXTERNAL_BACKEND=1</code> / <code>--external-backend</code> — Use external <code>python.exe</code> worker instead of in-process host</li>
+                <li><code>INKLING_USE_DISK_PYTHON=1</code> — Override embedded Python modules with on-disk <code>inkling_server/*.py</code> during development</li>
+              </ul>
+            </div>
+          </details>
+
+          <details>
+            <summary>CI, Verification &amp; Test Commands</summary>
+            <div class="details-body">
+<pre><code>go vet ./internal/... ./cmd/... ./tools/...
+go test -v ./internal/domain/... ./internal/backend/... ./internal/webhost/... ./internal/l10n/... ./internal/remote/... ./internal/pyhost/... ./frontend/view/...
+go test -v -timeout 240s ./internal/e2e/...
+.\.venv\Scripts\python.exe -m unittest tests.test_api tests.test_voice tests.test_thinking_cues tests.test_tool_router tests.test_mcp tests.test_search tests.test_fs tests.test_memory tests.test_notes tests.test_math tests.test_prompt_stats tests.test_threads tests.test_applet_presets tests.test_applet_actions tests.test_diagnostics tests.test_tool_protocol tests.test_service_concurrency</code></pre>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/agent-icon.png" alt="" width="24" height="24" />
+        <span>Inkling Studio &middot; MIT Licensed</span>
+      </div>
+      <div class="footer-links">
+        <a href="decision-model.md">KnowLine Decision Guide</a>
+        <a href="#top">Back to top &uarr;</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
