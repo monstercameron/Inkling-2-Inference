@@ -26,48 +26,55 @@ func transcriptOverscan(viewport float64) float64 { return max(600, 1.5*viewport
 // Geometry belongs to one mounted transcript. Streaming changes message
 // content far more often than it changes row identity or measured pitch.
 type turnLayout struct {
-	ids     []string
-	index   map[string]int
-	heights map[string]float64
-	pitches []float64
+	ids      []string
+	index    map[string]int
+	heights  map[string]float64
+	geometry *domain.TurnGeometry
 }
 
 func (l *turnLayout) syncIDs(turns []domain.RenderTurn) {
-	if len(turns) == len(l.ids) {
+	start := 0
+	if len(turns) >= len(l.ids) {
 		same := true
-		for i := range turns {
+		for i := range l.ids {
 			if turns[i].Anchor.ID != l.ids[i] {
 				same = false
 				break
 			}
 		}
 		if same {
-			return
+			start = len(l.ids)
+			if start == len(turns) {
+				return
+			}
 		}
 	}
-	l.ids = make([]string, len(turns))
-	l.index = make(map[string]int, len(turns))
-	for i := range turns {
-		id := turns[i].Anchor.ID
-		l.ids[i], l.index[id] = id, i
+	if start == 0 {
+		l.ids = make([]string, 0, len(turns))
+		l.index = make(map[string]int, len(turns))
 	}
-	l.pitches = nil
+	for i := start; i < len(turns); i++ {
+		id := turns[i].Anchor.ID
+		l.ids = append(l.ids, id)
+		l.index[id] = i
+	}
+	l.geometry = nil
 }
 
 func (l *turnLayout) updateHeights(rows map[string]float64) {
 	for id, h := range rows {
 		if l.heights[id] != h {
 			l.heights[id] = h
-			l.pitches = nil
+			l.geometry = nil
 		}
 	}
 }
 
-func (l *turnLayout) currentPitches() []float64 {
-	if l.pitches == nil {
-		l.pitches = domain.TurnPitches(l.ids, l.heights)
+func (l *turnLayout) currentGeometry() *domain.TurnGeometry {
+	if l.geometry == nil {
+		l.geometry = domain.IndexTurnPitches(domain.TurnPitches(l.ids, l.heights))
 	}
-	return l.pitches
+	return l.geometry
 }
 
 // transcript renders the conversation. Long threads are windowed: only the
@@ -84,10 +91,10 @@ func transcript(p ChatProps) ui.Node {
 		layout.Set(&turnLayout{heights: make(map[string]float64)})
 	}
 	measured := layout.Get()
-	var pitches []float64
+	var geometry *domain.TurnGeometry
 	if virtual {
 		measured.syncIDs(p.Turns)
-		pitches = measured.currentPitches()
+		geometry = measured.currentGeometry()
 	}
 
 	// reading: the reader is positioned mid-thread (their place is kept);
@@ -100,8 +107,8 @@ func transcript(p ChatProps) ui.Node {
 		if reading.Get() {
 			measured.syncIDs(p.Turns)
 			if k, ok := measured.index[p.Anchor.TurnID]; ok {
-				initialPitches := measured.currentPitches()
-				return domain.WindowForScroll(initialPitches, domain.TurnOffset(initialPitches, k)+p.Anchor.Offset, viewport.Get(), overscan)
+				initialGeometry := measured.currentGeometry()
+				return initialGeometry.Window(initialGeometry.Offset(k)+p.Anchor.Offset, viewport.Get(), overscan)
 			}
 		}
 		return domain.TurnWindow{End: -1}
@@ -111,9 +118,9 @@ func transcript(p ChatProps) ui.Node {
 	switch {
 	case !virtual:
 	case reading.Get():
-		w = win.Get().Resolve(pitches)
+		w = geometry.Resolve(win.Get())
 	default:
-		w = domain.WindowForScroll(pitches, domain.TurnOffset(pitches, n)-viewport.Get(), viewport.Get(), overscan)
+		w = geometry.Window(geometry.Offset(n)-viewport.Get(), viewport.Get(), overscan)
 	}
 	start, end := w.Span(n)
 
@@ -173,17 +180,17 @@ func transcript(p ChatProps) ui.Node {
 				viewport.Set(vh)
 			}
 			vh = viewport.Get()
-			fresh := measured.currentPitches()
+			fresh := measured.currentGeometry()
 			next := domain.TurnWindow{End: -1}
 			if !known {
 				// A long jump into the padding: window around the raw offset.
-				next = domain.WindowForScroll(fresh, top, vh, transcriptOverscan(vh))
+				next = fresh.Window(top, vh, transcriptOverscan(vh))
 			} else if k, ok := measured.index[a.TurnID]; ok && a.Restores() {
 				// Position in turn terms (the turn at the top and how far into
 				// it), not the raw offset: the offset is relative to padding
 				// laid out from older estimates, the turn is not. So the new
 				// window always contains what is on screen.
-				next = domain.WindowForScroll(fresh, domain.TurnOffset(fresh, k)+a.Offset, vh, transcriptOverscan(vh))
+				next = fresh.Window(fresh.Offset(k)+a.Offset, vh, transcriptOverscan(vh))
 			}
 			if cur := win.Get(); next.Start != cur.Start || next.End != cur.End || wasReading != reading.Get() {
 				win.Set(next)

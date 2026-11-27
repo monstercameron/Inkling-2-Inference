@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const MaxImageAttachments = 10
@@ -202,7 +203,7 @@ func BuildSystemMessages(
 	}
 	if opts.AppsEnabled {
 		sys = append(sys, map[string]any{
-			"role": "system",
+			"role":    "system",
 			"content": "LIVE CONTROL WIDGETS & LOCAL/NETWORK AUTOMATION: You can embed parameterized prebuilt apps via ```applet-preset JSON blocks (everyday apps: calculator, timer, stopwatch, pomodoro, todo, unit_converter, world_clock, habit_tracker, expense_splitter, budget_tracker, scratchpad, decision_wheel; control widgets: slider, toggle, button_pad, color_picker, thermostat, media_remote, status_monitor, control_panel) AND wire them to real local-machine or LAN/home-automation APIs using applet_action_register (kind='python' or kind='http'). Widgets invoke registered backend actions live through the sandboxed window.inklingAction(name, payload) bridge on both desktop and mobile.",
 		})
 	}
@@ -425,17 +426,38 @@ type RenderTurn struct {
 }
 
 func GroupMessagesForRender(msgs []ChatMessage) []RenderTurn {
-	var turns []RenderTurn
+	// A RenderTurn contains a full anchor message. Count the displayed rows
+	// before allocating so streaming a long history never copies growing arrays
+	// of turns or reserves a row for each tool result.
+	count := 0
+	inAssistant := false
+	for i := range msgs {
+		switch msgs[i].Role {
+		case "user":
+			count++
+			inAssistant = false
+		case "tool":
+		default:
+			if !inAssistant {
+				count++
+				inAssistant = true
+			}
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	turns := make([]RenderTurn, 0, count)
 	i := 0
 	for i < len(msgs) {
-		m := msgs[i]
+		m := &msgs[i]
 		if m.Role == "tool" {
 			i++
 			continue
 		}
 		if m.Role == "user" {
 			turns = append(turns, RenderTurn{
-				Anchor:   m,
+				Anchor:   *m,
 				Role:     "user",
 				Content:  m.Content,
 				Images:   m.Images,
@@ -447,17 +469,18 @@ func GroupMessagesForRender(msgs []ChatMessage) []RenderTurn {
 		}
 		// Collapse consecutive assistant + tool rounds into one assistant turn bubble.
 		turn := RenderTurn{
-			Anchor: m,
+			Anchor: *m,
 			Role:   "assistant",
 		}
-		var reasonParts []string
+		var singleReason [1]string
+		reasonParts := singleReason[:0]
 		var lastContent string
 		for i < len(msgs) && msgs[i].Role != "user" {
-			cur := msgs[i]
+			cur := &msgs[i]
 			if cur.Role == "assistant" {
-				turn.Anchor = cur
-				if strings.TrimSpace(cur.Reasoning) != "" {
-					reasonParts = append(reasonParts, strings.TrimSpace(cur.Reasoning))
+				turn.Anchor = *cur
+				if reason := strings.TrimSpace(cur.Reasoning); reason != "" {
+					reasonParts = append(reasonParts, reason)
 				}
 				turn.ReasoningMs += cur.ReasoningMs
 				if len(cur.ToolRuns) > 0 {
@@ -620,16 +643,54 @@ var (
 // PreviewText turns a Markdown reply into a one-line plain-text preview of
 // at most maxRunes runes (lists of conversations, notifications).
 func PreviewText(md string, maxRunes int) string {
-	s := previewFence.ReplaceAllString(md, " ")
-	s = previewImage.ReplaceAllString(s, "$1")
-	s = previewLink.ReplaceAllString(s, "$1")
-	s = previewLineTag.ReplaceAllString(s, "")
-	s = previewMarks.ReplaceAllString(s, "")
-	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); maxRunes > 0 && len(r) > maxRunes {
-		s = strings.TrimSpace(string(r[:maxRunes])) + "…"
+	s := md
+	if strings.Contains(s, "```") {
+		s = previewFence.ReplaceAllString(s, " ")
 	}
-	return s
+	if strings.Contains(s, "![") {
+		s = previewImage.ReplaceAllString(s, "$1")
+	}
+	if strings.Contains(s, "](") {
+		s = previewLink.ReplaceAllString(s, "$1")
+	}
+	if strings.ContainsAny(s, "#>+-*|0123456789") {
+		s = previewLineTag.ReplaceAllString(s, "")
+	}
+	if strings.ContainsAny(s, "*~`|") {
+		s = previewMarks.ReplaceAllString(s, "")
+	}
+	if maxRunes <= 0 {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	// Stop normalizing at the preview boundary. Count Unicode code points
+	// while keeping the original bytes in previews that fit in full.
+	var out strings.Builder
+	remaining := maxRunes
+	for word := range strings.FieldsSeq(s) {
+		if out.Len() > 0 {
+			if remaining == 0 {
+				return truncatedPreview(out.String())
+			}
+			out.WriteByte(' ')
+			remaining--
+		}
+		for i := range word {
+			if remaining == 0 {
+				out.WriteString(word[:i])
+				return truncatedPreview(out.String())
+			}
+			remaining--
+		}
+		out.WriteString(word)
+	}
+	return out.String()
+}
+
+func truncatedPreview(prefix string) string {
+	if !utf8.ValidString(prefix) {
+		prefix = string([]rune(prefix))
+	}
+	return strings.TrimRight(prefix, " ") + "…"
 }
 
 // ToolRunGroup is a tool run shown once with how many times it repeated.
@@ -645,7 +706,7 @@ func GroupToolRuns(runs []ToolRunInfo) []ToolRunGroup {
 	for _, r := range runs {
 		if n := len(out); n > 0 {
 			last := &out[n-1]
-			if last.Run.Name == r.Name && last.Run.State == r.State && CleanToolSummary(last.Run.Summary) == CleanToolSummary(r.Summary) {
+			if last.Run.Name == r.Name && last.Run.State == r.State && (last.Run.Summary == r.Summary || CleanToolSummary(last.Run.Summary) == CleanToolSummary(r.Summary)) {
 				last.Count++
 				last.Run.DurationMs += r.DurationMs
 				continue
@@ -661,7 +722,10 @@ var toolSummaryRequestID = regexp.MustCompile(`\s*\(request [0-9a-fA-F-]{6,}\)\s
 // CleanToolSummary is a tool result summary as a person should read it:
 // without wrapping quotes or a trailing diagnostic "(request <id>)".
 func CleanToolSummary(s string) string {
-	s = toolSummaryRequestID.ReplaceAllString(strings.TrimSpace(s), "")
+	s = strings.TrimSpace(s)
+	if strings.HasSuffix(s, ")") && strings.Contains(s, "(request ") {
+		s = toolSummaryRequestID.ReplaceAllString(s, "")
+	}
 	return strings.TrimSpace(strings.Trim(s, `"'`))
 }
 

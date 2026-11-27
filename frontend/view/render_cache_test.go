@@ -2,7 +2,6 @@ package view
 
 import (
 	"errors"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,19 +68,28 @@ func TestTurnLayoutInvalidatesOnReorderAndResize(t *testing.T) {
 	turns := []domain.RenderTurn{{Anchor: domain.ChatMessage{ID: "a"}}, {Anchor: domain.ChatMessage{ID: "b"}}}
 	layout.syncIDs(turns)
 	layout.updateHeights(map[string]float64{"a": 100, "b": 200})
-	first := layout.currentPitches()
+	first := layout.currentGeometry()
 	layout.updateHeights(map[string]float64{"b": 200})
 	layout.syncIDs(turns)
-	if &layout.currentPitches()[0] != &first[0] {
+	if layout.currentGeometry() != first {
 		t.Fatal("unchanged geometry rebuilt")
 	}
 	turns[0], turns[1] = turns[1], turns[0]
 	layout.syncIDs(turns)
-	if layout.index["b"] != 0 || !slices.Equal(layout.currentPitches(), []float64{200, 100}) {
+	if g := layout.currentGeometry(); layout.index["b"] != 0 || g.Offset(1) != 200 || g.Offset(2) != 300 {
 		t.Fatal("stale geometry after reorder")
 	}
 	layout.updateHeights(map[string]float64{"a": 300})
-	if !slices.Equal(layout.currentPitches(), []float64{200, 300}) {
+	if g := layout.currentGeometry(); g.Offset(1) != 200 || g.Offset(2) != 500 {
 		t.Fatal("stale geometry after resize")
+	}
+	turns = append(turns, domain.RenderTurn{Anchor: domain.ChatMessage{ID: "c"}})
+	layout.syncIDs(turns)
+	if g := layout.currentGeometry(); layout.index["c"] != 2 || g.Offset(3) != 750 {
+		t.Fatal("appended row missing from geometry")
+	}
+	layout.syncIDs(turns[:1])
+	if _, stale := layout.index["a"]; stale || len(layout.ids) != 1 {
+		t.Fatal("removed rows retained in index")
 	}
 }

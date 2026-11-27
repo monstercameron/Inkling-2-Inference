@@ -7,6 +7,37 @@ import (
 	"testing"
 )
 
+func TestStreamingMarkdownBoundaries(t *testing.T) {
+	src := "one\r\ntwo\r\n\r\n```go\r\ncode\r\n\r\n"
+	b := ParseMarkdown(src)
+	if len(b) != 2 || b[0].Raw != "one\ntwo" || b[1].Raw != "code\n\n" || !b[1].Open {
+		t.Fatalf("incorrect source ranges: %#v", b)
+	}
+	spans := ParseInline("[bad [**bold**](x) and [ok]( https://example.org )")
+	if len(spans) != 4 || spans[1].Kind != InlineBold || spans[3].Href != "https://example.org" {
+		t.Fatalf("delimiters skipped inline markup: %#v", spans)
+	}
+}
+
+func TestPreviewRuneBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		max  int
+		want string
+	}{
+		{" 東京\n café ", 2, "東京…"},
+		{" 東京\n café ", 3, "東京…"},
+		{" 東京\n café ", 4, "東京 c…"},
+		{" 東京\n café ", 7, "東京 café"},
+		{"x\xff", 2, "x\xff"},
+		{"x\xffy", 2, "x�…"},
+	} {
+		if got := PreviewText(tc.text, tc.max); got != tc.want {
+			t.Errorf("PreviewText(%q, %d) = %q, want %q", tc.text, tc.max, got, tc.want)
+		}
+	}
+}
+
 func TestMarkdownParsesHeadingsTablesCodeAndApplets(t *testing.T) {
 	src := "# Hello\n\nSome **bold** and `code` with [link](https://example.com).\n\n| Name | Score |\n| --- | --- |\n| Go | 10 |\n| Py | 9 |\n\n```go\nfmt.Println(\"hi\")\n```\n\n```chart\n{\"type\":\"bar\",\"title\":\"Demo\",\"data\":{\"labels\":[\"A\",\"B\"],\"datasets\":[{\"label\":\"V\",\"data\":[3,7]}]}}\n```"
 	blocks := ParseMarkdown(src)

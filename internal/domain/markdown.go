@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"unicode"
 )
 
 type BlockKind int
@@ -55,35 +56,69 @@ type MarkdownBlock struct {
 	Open bool
 }
 
+// A cursor keeps block text as a slice of the normalized source. A final
+// newline produces one empty line, including inside an unfinished fence.
+type markdownLines struct {
+	src        string
+	start, end int
+}
+
+func (l *markdownLines) next() {
+	l.start = l.end + 1
+	l.end = len(l.src)
+	if l.start < l.end {
+		if nl := strings.IndexByte(l.src[l.start:], '\n'); nl >= 0 {
+			l.end = l.start + nl
+		}
+	}
+}
+
+func (l markdownLines) more() bool   { return l.start <= len(l.src) }
+func (l markdownLines) line() string { return l.src[l.start:l.end] }
+
+func (l markdownLines) consumed(start int) string {
+	if start >= l.start {
+		return ""
+	}
+	return l.src[start : l.start-1]
+}
+
+func (l markdownLines) tableHeader() bool {
+	if l.end == len(l.src) || !strings.Contains(l.line(), "|") {
+		return false
+	}
+	l.next()
+	return isTableSeparator(l.line())
+}
+
 // ParseMarkdown converts Markdown text into structured blocks supporting
 // headings, GFM pipe tables, fenced code blocks (including ```applet, ```app,
 // ```chart, ```applet-preset), lists, blockquotes, horizontal rules, and inline styles.
 func ParseMarkdown(src string) []MarkdownBlock {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(src, "\n")
+	lines := markdownLines{src: src, end: -1}
+	lines.next()
 	var blocks []MarkdownBlock
-	i := 0
-	for i < len(lines) {
-		line := lines[i]
+	for lines.more() {
+		line := lines.line()
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
-			i++
+			lines.next()
 			continue
 		}
 
 		if strings.HasPrefix(trimmed, "```") {
 			lang := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
-			i++
-			var codeLines []string
-			for i < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
-				codeLines = append(codeLines, lines[i])
-				i++
+			lines.next()
+			start := lines.start
+			for lines.more() && !strings.HasPrefix(strings.TrimSpace(lines.line()), "```") {
+				lines.next()
 			}
-			open := i >= len(lines)
+			raw := lines.consumed(start)
+			open := !lines.more()
 			if !open {
-				i++
+				lines.next()
 			}
-			raw := strings.Join(codeLines, "\n")
 			switch lang {
 			case "applet", "app", "chart", "html-applet":
 				blocks = append(blocks, MarkdownBlock{Kind: BlockApplet, Lang: lang, Raw: raw, Open: open})
@@ -105,7 +140,7 @@ func ParseMarkdown(src string) []MarkdownBlock {
 
 		if isHorizontalRule(trimmed) {
 			blocks = append(blocks, MarkdownBlock{Kind: BlockHR})
-			i++
+			lines.next()
 			continue
 		}
 
@@ -116,22 +151,23 @@ func ParseMarkdown(src string) []MarkdownBlock {
 				Raw:   text,
 				Spans: ParseInline(text),
 			})
-			i++
+			lines.next()
 			continue
 		}
 
-		if i+1 < len(lines) && strings.Contains(line, "|") && isTableSeparator(lines[i+1]) {
+		if lines.tableHeader() {
 			headers := splitTableRow(line)
-			i += 2
+			lines.next()
+			lines.next()
 			var rows [][]string
-			rawLines := []string{"| " + strings.Join(headers, " | ") + " |"}
-			sep := make([]string, len(headers))
-			for idx := range sep {
-				sep[idx] = "---"
+			var raw strings.Builder
+			writeTableRow(&raw, headers)
+			raw.WriteString("\n|")
+			for range headers {
+				raw.WriteString(" --- |")
 			}
-			rawLines = append(rawLines, "| "+strings.Join(sep, " | ")+" |")
-			for i < len(lines) && strings.Contains(lines[i], "|") && strings.TrimSpace(lines[i]) != "" {
-				row := splitTableRow(lines[i])
+			for lines.more() && strings.Contains(lines.line(), "|") {
+				row := splitTableRow(lines.line())
 				for len(row) < len(headers) {
 					row = append(row, "")
 				}
@@ -139,24 +175,25 @@ func ParseMarkdown(src string) []MarkdownBlock {
 					row = row[:len(headers)]
 				}
 				rows = append(rows, row)
-				rawLines = append(rawLines, "| "+strings.Join(row, " | ")+" |")
-				i++
+				raw.WriteByte('\n')
+				writeTableRow(&raw, row)
+				lines.next()
 			}
 			blocks = append(blocks, MarkdownBlock{
 				Kind:    BlockTable,
 				Headers: headers,
 				Rows:    rows,
-				Raw:     strings.Join(rawLines, "\n"),
+				Raw:     raw.String(),
 			})
 			continue
 		}
 
 		if strings.HasPrefix(trimmed, ">") {
 			var qLines []string
-			for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), ">") {
-				q := strings.TrimPrefix(strings.TrimSpace(lines[i]), ">")
+			for lines.more() && strings.HasPrefix(strings.TrimSpace(lines.line()), ">") {
+				q := strings.TrimPrefix(strings.TrimSpace(lines.line()), ">")
 				qLines = append(qLines, strings.TrimSpace(q))
-				i++
+				lines.next()
 			}
 			raw := strings.Join(qLines, " ")
 			blocks = append(blocks, MarkdownBlock{
@@ -169,9 +206,9 @@ func ParseMarkdown(src string) []MarkdownBlock {
 
 		if ordered, itemText, ok := parseListItem(trimmed); ok {
 			items := [][]InlineSpan{ParseInline(itemText)}
-			i++
-			for i < len(lines) {
-				nextTrim := strings.TrimSpace(lines[i])
+			lines.next()
+			for lines.more() {
+				nextTrim := strings.TrimSpace(lines.line())
 				if nextTrim == "" {
 					break
 				}
@@ -180,7 +217,7 @@ func ParseMarkdown(src string) []MarkdownBlock {
 					break
 				}
 				items = append(items, ParseInline(nextText))
-				i++
+				lines.next()
 			}
 			blocks = append(blocks, MarkdownBlock{
 				Kind:    BlockList,
@@ -190,9 +227,10 @@ func ParseMarkdown(src string) []MarkdownBlock {
 			continue
 		}
 
-		var pLines []string
-		for i < len(lines) {
-			cur := lines[i]
+		start := lines.start
+		lines.next() // the first line passed every block opener above
+		for lines.more() {
+			cur := lines.line()
 			t := strings.TrimSpace(cur)
 			if t == "" || strings.HasPrefix(t, "```") || isHorizontalRule(t) || strings.HasPrefix(t, ">") {
 				break
@@ -203,13 +241,12 @@ func ParseMarkdown(src string) []MarkdownBlock {
 			if _, _, ok := parseListItem(t); ok {
 				break
 			}
-			if i+1 < len(lines) && strings.Contains(cur, "|") && isTableSeparator(lines[i+1]) {
+			if lines.tableHeader() {
 				break
 			}
-			pLines = append(pLines, cur)
-			i++
+			lines.next()
 		}
-		raw := strings.Join(pLines, "\n")
+		raw := lines.consumed(start)
 		blocks = append(blocks, MarkdownBlock{
 			Kind:  BlockParagraph,
 			Raw:   raw,
@@ -232,7 +269,8 @@ func parseAppletPresetBlock(raw string) (string, string) {
 			}
 		}
 	}
-	return strings.TrimSpace(strings.Split(trimmed, "\n")[0]), trimmed
+	first, _, _ := strings.Cut(trimmed, "\n")
+	return strings.TrimSpace(first), trimmed
 }
 
 func isHorizontalRule(s string) bool {
@@ -291,11 +329,20 @@ func splitTableRow(line string) []string {
 	return parts
 }
 
+func writeTableRow(b *strings.Builder, cells []string) {
+	b.WriteByte('|')
+	for _, cell := range cells {
+		b.WriteByte(' ')
+		b.WriteString(cell)
+		b.WriteString(" |")
+	}
+}
+
 func parseListItem(s string) (bool, string, bool) {
 	if len(s) >= 2 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && s[1] == ' ' {
 		return false, strings.TrimSpace(s[2:]), true
 	}
-	dot := strings.IndexByte(s, '.')
+	dot := strings.IndexByte(s[:min(4, len(s))], '.')
 	if dot > 0 && dot <= 3 && dot+1 < len(s) && s[dot+1] == ' ' {
 		for i := 0; i < dot; i++ {
 			if s[i] < '0' || s[i] > '9' {
@@ -312,8 +359,8 @@ func ParseInline(text string) []InlineSpan {
 	if text == "" {
 		return nil
 	}
-	// Fast path: plain text without any inline syntax delimiters needs zero scanning or copying.
-	if !strings.ContainsAny(text, "`*~[") {
+	first := strings.IndexAny(text, "`*~[")
+	if first < 0 {
 		return []InlineSpan{{Kind: InlineText, Text: text}}
 	}
 	var spans []InlineSpan
@@ -324,7 +371,11 @@ func ParseInline(text string) []InlineSpan {
 		}
 	}
 	n := len(text)
-	for i := 0; i < n; {
+	// An incomplete or invalid link leaves other inline markup in its label
+	// active. Remember rejected closing delimiters so nested openers cannot
+	// repeatedly scan the same suffix.
+	skipLinkUntil, closeParen := -1, -1
+	for i := first; i < n; {
 		if text[i] == '`' {
 			end := strings.IndexByte(text[i+1:], '`')
 			if end >= 0 {
@@ -365,18 +416,19 @@ func ParseInline(text string) []InlineSpan {
 				continue
 			}
 		}
-		if text[i] == '[' {
-			closeBracket := strings.IndexByte(text[i+1:], ']')
-			if closeBracket > 0 && i+1+closeBracket+1 < n && text[i+1+closeBracket+1] == '(' {
-				urlStart := i + 1 + closeBracket + 2
-				closeParen := strings.IndexByte(text[urlStart:], ')')
-				if closeParen > 0 {
-					label := text[i+1 : i+1+closeBracket]
-					href := strings.TrimSpace(text[urlStart : urlStart+closeParen])
+		if text[i] == '[' && i > skipLinkUntil {
+			skipLinkUntil = nextDelimiter(text, i+1, ']')
+			if skipLinkUntil > i+1 && skipLinkUntil < n-1 && text[skipLinkUntil+1] == '(' {
+				urlStart := skipLinkUntil + 2
+				if closeParen < urlStart {
+					closeParen = nextDelimiter(text, urlStart, ')')
+				}
+				if closeParen > urlStart && closeParen < n {
+					href := strings.TrimLeftFunc(text[urlStart:closeParen], unicode.IsSpace)
 					if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
 						flush(i)
-						spans = append(spans, InlineSpan{Kind: InlineLink, Text: label, Href: href})
-						i = urlStart + closeParen + 1
+						spans = append(spans, InlineSpan{Kind: InlineLink, Text: text[i+1 : skipLinkUntil], Href: strings.TrimSpace(href)})
+						i = closeParen + 1
 						plainStart = i
 						continue
 					}
@@ -387,6 +439,13 @@ func ParseInline(text string) []InlineSpan {
 	}
 	flush(n)
 	return spans
+}
+
+func nextDelimiter(text string, start int, delimiter byte) int {
+	if offset := strings.IndexByte(text[start:], delimiter); offset >= 0 {
+		return start + offset
+	}
+	return len(text)
 }
 
 // BuildAppletSrcDoc wraps an inline ```applet or ```chart snippet into a clean dark-themed

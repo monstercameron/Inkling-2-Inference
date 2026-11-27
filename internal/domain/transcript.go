@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"math"
 	"sort"
 )
 
@@ -123,6 +124,69 @@ func WindowForScroll(pitches []float64, scrollTop, viewport, overscan float64) T
 	return w.Resolve(pitches)
 }
 
+// TurnGeometry indexes one immutable set of positive row pitches. Prefix
+// offsets preserve the addition order used by TurnOffset and WindowForScroll.
+type TurnGeometry struct {
+	pitches  []float64
+	offsets  []float64
+	integral bool
+}
+
+func IndexTurnPitches(pitches []float64) *TurnGeometry {
+	g := &TurnGeometry{pitches: pitches, offsets: make([]float64, len(pitches)+1), integral: true}
+	for i, h := range pitches {
+		g.offsets[i+1] = g.offsets[i] + h
+		if h != math.Trunc(h) {
+			g.integral = false
+		}
+	}
+	g.integral = g.integral && g.offsets[len(pitches)] < 1<<53
+	return g
+}
+
+func (g *TurnGeometry) Offset(row int) float64 {
+	return g.offsets[min(max(row, 0), len(g.pitches))]
+}
+
+func (g *TurnGeometry) Resolve(w TurnWindow) TurnWindow {
+	n := len(g.pitches)
+	start, end := w.Span(n)
+	w.Start, w.PadTop, w.PadBottom = start, g.offsets[start], 0
+	if w.End >= 0 {
+		w.End = end
+	} else {
+		w.End = -1
+	}
+	if end < n {
+		if g.integral {
+			w.PadBottom = g.offsets[n] - g.offsets[end]
+		} else {
+			// Estimated rows can have fractional heights. Preserve the forward
+			// sum so half-pixel padding rounds exactly as it did before indexing.
+			w.PadBottom = TurnOffset(g.pitches[end:], n-end)
+		}
+	}
+	return w
+}
+
+func (g *TurnGeometry) Window(scrollTop, viewport, overscan float64) TurnWindow {
+	n := len(g.pitches)
+	if n == 0 {
+		return TurnWindow{End: -1}
+	}
+	lo, hi := scrollTop-overscan, scrollTop+viewport+overscan
+	if hi < lo {
+		return WindowForScroll(g.pitches, scrollTop, viewport, overscan)
+	}
+	start := min(n-1, sort.Search(n, func(i int) bool { return g.offsets[i+1] > lo }))
+	end := sort.Search(n, func(i int) bool { return g.offsets[i] >= hi })
+	end = max(end, start+1)
+	if end == n {
+		end = -1
+	}
+	return g.Resolve(TurnWindow{Start: start, End: end})
+}
+
 // ScrollAnchor remembers where a reader was in a thread: the turn at the top
 // of the viewport and how far (px) it was scrolled past, or that they were
 // following the end. Turn-relative, so it survives virtualization and
@@ -161,14 +225,14 @@ func EncodeScrollAnchors(anchors map[string]ScrollAnchor, keep func(threadID str
 			}
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		ai, aj := anchors[ids[i]], anchors[ids[j]]
-		if ai.AtEnd != aj.AtEnd {
-			return !ai.AtEnd
-		}
-		return ids[i] < ids[j]
-	})
 	if len(ids) > MaxScrollAnchors {
+		sort.Slice(ids, func(i, j int) bool {
+			ai, aj := anchors[ids[i]], anchors[ids[j]]
+			if ai.AtEnd != aj.AtEnd {
+				return !ai.AtEnd
+			}
+			return ids[i] < ids[j]
+		})
 		ids = ids[:MaxScrollAnchors]
 	}
 	out := make(map[string]ScrollAnchor, len(ids))

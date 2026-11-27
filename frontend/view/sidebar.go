@@ -10,22 +10,20 @@ import (
 
 type threadRowProps struct {
 	T     ThreadVM
-	P     SidebarProps
+	P     *SidebarProps
+	Tr    Loc
 	First bool
 	Last  bool
 	Now   time.Time
 }
 
-func threadRows(threads []ThreadVM, p SidebarProps, now time.Time) []ui.Node {
-	rows := make([]threadRowProps, 0, len(threads))
-	for i, t := range threads {
-		rows = append(rows, threadRowProps{T: t, P: p, First: i == 0, Last: i == len(threads)-1, Now: now})
-	}
-	return MapKeyedComponent(rows, func(r threadRowProps) any { return r.T.ID }, func(r threadRowProps) ui.Node {
-		if r.P.RenamingID == r.T.ID {
-			return ui.CreateElement(renameRow, r)
+func threadRows(tr Loc, threads []ThreadVM, p *SidebarProps, now time.Time) []ui.Node {
+	return MapKeyedIndexed(threads, func(_ int, t ThreadVM) any { return t.ID }, func(i int, t ThreadVM) ui.Node {
+		row := threadRowProps{T: t, P: p, Tr: tr, First: i == 0, Last: i == len(threads)-1, Now: now}
+		if p.RenamingID == t.ID {
+			return ui.CreateElement(renameRow, row)
 		}
-		return ui.CreateElement(threadItem, r)
+		return ui.CreateElement(threadItem, row)
 	})
 }
 
@@ -80,10 +78,11 @@ func Sidebar(p SidebarProps) ui.Node {
 				})),
 		),
 		Nav(ClassStr("threads"), AriaLabel(tr.T("sidebar.listLabel")),
-			IfElse(len(visible) == 0 && q != "",
-				P(ClassStr("empty-note"), Role("status"), tr.T("sidebar.noMatches")),
-				Ul(ClassStr("thread-list"), Role("list"), threadRows(visible, p, now)),
-			),
+			ui.If(len(visible) == 0 && q != "", func() ui.Node {
+				return P(ClassStr("empty-note"), Role("status"), tr.T("sidebar.noMatches"))
+			}, func() ui.Node {
+				return Ul(ClassStr("thread-list"), Role("list"), threadRows(tr, visible, &p, now))
+			}),
 		),
 		If(len(p.Archived) > 0, ui.CreateElement(archivedSection, archivedProps{All: p.Archived, Visible: archived, P: p, Now: now})),
 		Footer(ClassStr("sidebar-foot"), Icon("shield"), Span(tr.T("app.privacy"))),
@@ -107,12 +106,12 @@ func archivedSection(a archivedProps) ui.Node {
 			Span(tr.T("sidebar.archived", Args{"count": len(a.All)})),
 			Icon("down", "chev"),
 		),
-		Show(a.P.ArchivedOpen, Ul(ID("archived-list"), ClassStr("thread-list is-archived"), Role("list"), threadRows(a.Visible, a.P, a.Now))),
+		Show(a.P.ArchivedOpen, Ul(ID("archived-list"), ClassStr("thread-list is-archived"), Role("list"), threadRows(tr, a.Visible, &a.P, a.Now))),
 	)
 }
 
 func renameRow(rp threadRowProps) ui.Node {
-	tr := UseTr()
+	tr := rp.Tr
 	t, p := rp.T, rp.P
 	return Li(
 		ClassStr("thread is-renaming"),
@@ -136,7 +135,7 @@ func renameRow(rp threadRowProps) ui.Node {
 }
 
 func threadItem(rp threadRowProps) ui.Node {
-	tr := UseTr()
+	tr := rp.Tr
 	t, p := rp.T, rp.P
 	var items []MenuItem
 	if t.Archived {
@@ -159,7 +158,9 @@ func threadItem(rp threadRowProps) ui.Node {
 			ClassStr("thread-link"), Type("button"),
 			AttrIf(t.Active, "aria-current", "page"),
 			OnClick(func() { p.OnSelect(t.ID) }),
-			If(t.Running, Span(ClassStr("pulse-dot"), Span(ClassStr("sr-only"), tr.T("sidebar.generating")))),
+			ui.If(t.Running, func() ui.Node {
+				return Span(ClassStr("pulse-dot"), Span(ClassStr("sr-only"), tr.T("sidebar.generating")))
+			}),
 			Span(ClassStr("thread-title-text"), t.Title),
 			Span(ClassStr("thread-meta"), tr.Ago(t.UpdatedAt, rp.Now)),
 		),

@@ -65,6 +65,35 @@ func TestTurnPitchesEstimate(t *testing.T) {
 	}
 }
 
+func TestIndexedGeometryMatchesLinearWindows(t *testing.T) {
+	for _, pitch := range []float64{77, 88.5, 250.0 / 3} {
+		pitches := uniform(171, pitch)
+		for i := 0; i < len(pitches); i += 5 {
+			pitches[i] = float64(37 + i)
+		}
+		g := IndexTurnPitches(pitches)
+		for row := -1; row <= len(pitches)+1; row++ {
+			top := TurnOffset(pitches, row)
+			if g.Offset(row) != top {
+				t.Fatalf("offset at %d differs", row)
+			}
+			for _, delta := range []float64{-0.25, 0, 0.25, 750} {
+				for _, overscan := range []float64{0, 600} {
+					want := WindowForScroll(pitches, top+delta, 840, overscan)
+					if got := g.Window(top+delta, 840, overscan); got != want {
+						t.Fatalf("row %d pitch %g: got %+v, want %+v", row, pitch, got, want)
+					}
+				}
+			}
+		}
+		for _, w := range []TurnWindow{{Start: -8, End: 3}, {Start: 800, End: -1}, {Start: 90, End: 42}} {
+			if got, want := g.Resolve(w), w.Resolve(pitches); got != want {
+				t.Fatalf("resolve %+v: got %+v, want %+v", w, got, want)
+			}
+		}
+	}
+}
+
 func TestScrollAnchorsRoundTrip(t *testing.T) {
 	in := map[string]ScrollAnchor{
 		"t1":    {TurnID: "m5", Offset: 42.5},

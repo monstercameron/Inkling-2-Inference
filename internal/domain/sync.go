@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
 )
@@ -156,10 +157,20 @@ func ThreadsEqual(a, b []Thread) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	// These differences survive JSON encoding, including for legacy data.
+	// Most changed snapshots can be rejected before encoding attachments and
+	// message bodies. Keep canonical JSON as the authority for equal headers.
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.UpdatedAt != y.UpdatedAt || x.CreatedAt != y.CreatedAt || len(x.Messages) != len(y.Messages) ||
+			x.Archived != y.Archived || x.TitleCustom != y.TitleCustom || x.TitleRefined != y.TitleRefined {
+			return false
+		}
+	}
 	ra, errA := json.Marshal(a)
-	rb, errB := json.Marshal(b)
-	if errA != nil || errB != nil {
+	if errA != nil {
 		return false
 	}
-	return string(ra) == string(rb)
+	rb, errB := json.Marshal(b)
+	return errB == nil && bytes.Equal(ra, rb)
 }
