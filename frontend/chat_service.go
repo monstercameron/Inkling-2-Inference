@@ -17,13 +17,14 @@ import (
 )
 
 type ChatCallbacks struct {
-	OnThreadUpdate func(thread domain.Thread)
-	OnBrowserOpen  func(state domain.BrowserState)
-	OnVoiceChanged func()
-	OnStatusSync   func()
-	OnMemorySync   func()
-	OnNotify       func(title, msg string)
-	OnError        func(err string)
+	OnThreadUpdate     func(thread domain.Thread)
+	OnThreadLiveUpdate func(thread domain.Thread)
+	OnBrowserOpen      func(state domain.BrowserState)
+	OnVoiceChanged     func()
+	OnStatusSync       func()
+	OnMemorySync       func()
+	OnNotify           func(title, msg string)
+	OnError            func(err string)
 }
 
 type ChatRunner struct {
@@ -152,7 +153,7 @@ func (cr *ChatRunner) Run(
 			speech.StartThinkingMask(vc)
 		}
 
-		// Gather enabled tool schemas from backend endpoints.
+		// Gather enabled tool schemas concurrently (eliminates 6-8 sequential round-trips per turn).
 		type toolResp struct {
 			Tools []map[string]any `json:"tools"`
 		}
@@ -164,30 +165,26 @@ func (cr *ChatRunner) Run(
 			return nil
 		}
 		var browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, voiceTools, searchTools []map[string]any
-		if opts.BrowserEnabled {
-			browserTools = fetchTools("/api/browser/tools")
+		var wg sync.WaitGroup
+		fetchAsync := func(enabled bool, path string, dst *[]map[string]any) {
+			if !enabled {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				*dst = fetchTools(path)
+			}()
 		}
-		if opts.FSEnabled && st.FS.ToolCount > 0 {
-			fsTools = fetchTools("/api/fs/tools")
-		}
-		if opts.MCPEnabled && st.MCP.ToolCount > 0 {
-			mcpTools = fetchTools("/api/mcp/tools")
-		}
-		if st.Notify.ToolCount > 0 {
-			notifyTools = fetchTools("/api/notify/tools")
-		}
-		if opts.AppsEnabled && st.Applets.ToolCount > 0 {
-			appletTools = fetchTools("/api/applets/tools")
-		}
-		if st.Memory.ToolCount > 0 {
-			memoryTools = fetchTools("/api/memory/tools")
-		}
-		if st.Voice.ToolCount > 0 {
-			voiceTools = fetchTools("/api/voice/tools")
-		}
-		if opts.SearchEnabled && st.Search.ToolCount > 0 {
-			searchTools = fetchTools("/api/search/tools")
-		}
+		fetchAsync(opts.BrowserEnabled, "/api/browser/tools", &browserTools)
+		fetchAsync(opts.FSEnabled && st.FS.ToolCount > 0, "/api/fs/tools", &fsTools)
+		fetchAsync(opts.MCPEnabled && st.MCP.ToolCount > 0, "/api/mcp/tools", &mcpTools)
+		fetchAsync(st.Notify.ToolCount > 0, "/api/notify/tools", &notifyTools)
+		fetchAsync(opts.AppsEnabled && st.Applets.ToolCount > 0, "/api/applets/tools", &appletTools)
+		fetchAsync(st.Memory.ToolCount > 0, "/api/memory/tools", &memoryTools)
+		fetchAsync(st.Voice.ToolCount > 0, "/api/voice/tools", &voiceTools)
+		fetchAsync(opts.SearchEnabled && st.Search.ToolCount > 0, "/api/search/tools", &searchTools)
+		wg.Wait()
 
 		nameSet := func(list []map[string]any) map[string]bool {
 			m := map[string]bool{}
@@ -342,9 +339,13 @@ func (cr *ChatRunner) Run(
 				if ev.Metrics != nil {
 					cur.Metrics = ev.Metrics
 				}
-				if time.Since(lastRender) >= 45*time.Millisecond {
+				if time.Since(lastRender) >= 60*time.Millisecond {
 					lastRender = time.Now()
-					cb.OnThreadUpdate(thread)
+					if cb.OnThreadLiveUpdate != nil {
+						cb.OnThreadLiveUpdate(thread)
+					} else {
+						cb.OnThreadUpdate(thread)
+					}
 				}
 				return nil
 			})

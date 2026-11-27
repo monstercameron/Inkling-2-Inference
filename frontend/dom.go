@@ -257,8 +257,46 @@ func scrollElementToBottom(id string) {
 	el.Set("scrollTop", el.Get("scrollHeight"))
 }
 
+var lastDocTitle string
+
 func setDocumentTitle(title string) {
+	if title == lastDocTitle {
+		return
+	}
+	lastDocTitle = title
 	js.Global().Get("document").Set("title", title)
+}
+
+// copyFloat32ArrayBytes copies a Web Audio Float32Array into a Go byte slice
+// using a single bulk js.CopyBytesToGo call (avoiding thousands of per-sample JS calls).
+func copyFloat32ArrayBytes(f32 js.Value, dst []byte) []byte {
+	byteLen := f32.Get("byteLength").Int()
+	if byteLen <= 0 {
+		return dst[:0]
+	}
+	if cap(dst) < byteLen {
+		dst = make([]byte, byteLen)
+	} else {
+		dst = dst[:byteLen]
+	}
+	u8 := js.Global().Get("Uint8Array").New(f32.Get("buffer"), f32.Get("byteOffset"), byteLen)
+	js.CopyBytesToGo(dst, u8)
+	return dst
+}
+
+// updateCooldownBarDOM smoothly animates the cooldown fuse bar in-place without
+// triggering a full GoWebComponents root VDOM re-render at 16fps.
+func updateCooldownBarDOM(progress float64) {
+	el := js.Global().Get("document").Call("getElementById", "voice-cooldown-fill")
+	if el.IsNull() || el.IsUndefined() {
+		return
+	}
+	if progress < 0 {
+		progress = 0
+	} else if progress > 1 {
+		progress = 1
+	}
+	el.Get("style").Set("transform", fmt.Sprintf("scaleX(%.4f)", progress))
 }
 
 func browserNotify(title, body string) {

@@ -279,6 +279,9 @@ class VoiceManager:
         self.kokoro_dir = Path(kokoro_dir)
         self._job = _WindowsJob()
 
+        # Shared persistent loopback HTTP client for low-latency local engine calls
+        self._http_client: httpx.AsyncClient | None = None
+
         # STT (Nemotron ASR via nemo-speech.exe)
         self._stt_lock = asyncio.Lock()
         self._stt_proc: subprocess.Popen[bytes] | None = None
@@ -906,6 +909,14 @@ class VoiceManager:
             return "kokoro://in-process"
         return await self.ensure_qwen_tts()
 
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(180.0, connect=5.0),
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            )
+        return self._http_client
+
     async def transcribe(self, raw_audio: bytes, *, punctuation: bool = True) -> dict[str, Any]:
         wav_bytes = await asyncio.to_thread(normalize_audio_to_wav, raw_audio)
         base_url = await self.ensure_stt()
@@ -913,12 +924,13 @@ class VoiceManager:
         data = {}
         if not punctuation:
             data["automatic_punctuation"] = "false"
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{base_url}/v1/audio/transcriptions",
-                files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                data=data,
-            )
+        client = self._get_http_client()
+        resp = await client.post(
+            f"{base_url}/v1/audio/transcriptions",
+            files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+            data=data,
+            timeout=120.0,
+        )
         if resp.status_code != 200:
             raise RuntimeError(f"STT service returned HTTP {resp.status_code}: {resp.text[:300]}")
         payload = resp.json()
@@ -943,17 +955,18 @@ class VoiceManager:
         base_url = await self.ensure_magpie()
         async with self._magpie_synth_lock:
             t0 = time.perf_counter()
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    f"{base_url}/v1/audio/speech",
-                    json={
-                        "model": "magpie",
-                        "input": spoken,
-                        "voice": chosen_voice,
-                        "language": chosen_lang,
-                        "response_format": "wav",
-                    },
-                )
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{base_url}/v1/audio/speech",
+                json={
+                    "model": "magpie",
+                    "input": spoken,
+                    "voice": chosen_voice,
+                    "language": chosen_lang,
+                    "response_format": "wav",
+                },
+                timeout=60.0,
+            )
             if resp.status_code != 200:
                 raise RuntimeError(f"MagpieTTS failed ({resp.status_code}): {resp.text[:300]}")
             wav_bytes = resp.content
@@ -1102,4 +1115,7 @@ class VoiceManager:
 
     async def shutdown(self) -> None:
         await self.unload("all")
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
         self._job.close()

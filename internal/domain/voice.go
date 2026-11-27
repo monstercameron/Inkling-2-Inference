@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	VoicePostWordTimeoutMs    = 2000
-	VoiceInitialWakeTimeoutMs = 5000
+	VoicePostWordTimeoutMs    = 1350
+	VoiceInitialWakeTimeoutMs = 4500
 	SpeechNormalVolume        = 1.0
 	SpeechDuckedVolume        = 0.14
 	SpeechDuckFadeMs          = 180
@@ -19,7 +19,7 @@ const (
 	WakeTargetSampleRate      = 16000
 	WakeFrameSamples          = 512 // 32 ms at 16 kHz (matches Silero VAD)
 	WakeMaxPrerollFrames      = 14  // ~448 ms
-	WakeHangoverFrames        = 12  // ~384 ms
+	WakeHangoverFrames        = 8   // ~256 ms
 )
 
 // BargeInAction represents the domain decision after a wake-word ducked dictation completes.
@@ -229,8 +229,32 @@ func ExtractSpeakableSentences(fullText string, startIndex int, flush bool) (sen
 	return sentences, cursor
 }
 
+// DecodeFloat32LE converts little-endian IEEE-754 float32 bytes (e.g. from a bulk
+// Uint8Array copy of Web Audio's Float32Array) into float32 samples, reusing dst when possible.
+func DecodeFloat32LE(raw []byte, dst []float32) []float32 {
+	n := len(raw) / 4
+	if cap(dst) < n {
+		dst = make([]float32, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+	}
+	return dst
+}
+
 func EncodeFloat32ToPCM16(samples []float32) []byte {
-	buf := make([]byte, len(samples)*2)
+	return EncodeFloat32ToPCM16Into(samples, nil)
+}
+
+func EncodeFloat32ToPCM16Into(samples []float32, dst []byte) []byte {
+	need := len(samples) * 2
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
 	for i, s := range samples {
 		v := float64(s)
 		if v < -1 {
@@ -244,9 +268,9 @@ func EncodeFloat32ToPCM16(samples []float32) []byte {
 		} else {
 			q = int16(math.Round(v * 32767))
 		}
-		binary.LittleEndian.PutUint16(buf[i*2:], uint16(q))
+		binary.LittleEndian.PutUint16(dst[i*2:], uint16(q))
 	}
-	return buf
+	return dst
 }
 
 type WakeGateEvent struct {

@@ -832,6 +832,20 @@ async def voice_wake_ws(websocket: WebSocket):
         )
     )
     print(f"[wake] client connected (word={session.wake_word!r}, vad={session.vad_threshold})", flush=True)
+
+    async def _prewarm_stt():
+        try:
+            await asyncio.sleep(0.25)
+            st = voice_manager.status()
+            if st["stt"]["available"] and st["stt"]["state"] == "unloaded":
+                await voice_manager.ensure_stt()
+                print("[wake] pre-warmed Nemotron ASR", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    prewarm_task = asyncio.create_task(_prewarm_stt())
     try:
         while True:
             try:
@@ -885,6 +899,7 @@ async def voice_wake_ws(websocket: WebSocket):
         except Exception:
             pass
     finally:
+        prewarm_task.cancel()
         try:
             await websocket.close()
         except Exception:

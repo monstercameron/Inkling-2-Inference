@@ -290,8 +290,8 @@ class WakeEngineSession:
         else:
             self._silence_frames += 1
 
-        # End of utterance (~320 ms trailing silence) or max armed clip (~6 s)
-        if self._silence_frames >= 10 or len(self._speech_buf) >= FRAME_BYTES * 190:
+        # End of utterance (~224 ms trailing silence) or max armed clip (~6 s)
+        if self._silence_frames >= 7 or len(self._speech_buf) >= FRAME_BYTES * 190:
             return await self._finalize_armed_utterance()
         return None
 

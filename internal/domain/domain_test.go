@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/binary"
 	"math"
 	"strings"
 	"testing"
@@ -109,5 +110,30 @@ func TestWakeGatePrerollAndHangover(t *testing.T) {
 	tailEvts := g.Process(tail)
 	if len(tailEvts) == 0 || tailEvts[len(tailEvts)-1].Type != "silence" {
 		t.Fatal("expected trailing silence event after hangover")
+	}
+}
+
+func TestDecodeFloat32LEAndPCM16Into(t *testing.T) {
+	in := []float32{-1.0, -0.5, 0.0, 0.5, 1.0}
+	raw := make([]byte, len(in)*4)
+	for i, v := range in {
+		binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(v))
+	}
+	reused := make([]float32, 0, 8)
+	got := DecodeFloat32LE(raw, reused)
+	if len(got) != len(in) {
+		t.Fatalf("expected %d samples, got %d", len(in), len(got))
+	}
+	for i := range in {
+		if got[i] != in[i] {
+			t.Fatalf("sample[%d]: want %v, got %v", i, in[i], got[i])
+		}
+	}
+	pcm := EncodeFloat32ToPCM16Into(got, make([]byte, 0, 16))
+	if len(pcm) != len(in)*2 {
+		t.Fatalf("expected %d pcm bytes, got %d", len(in)*2, len(pcm))
+	}
+	if int16(binary.LittleEndian.Uint16(pcm[0:2])) != -32768 || int16(binary.LittleEndian.Uint16(pcm[8:10])) != 32767 {
+		t.Fatalf("unexpected PCM16 extremes: %x", pcm)
 	}
 }

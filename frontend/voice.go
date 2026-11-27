@@ -77,6 +77,10 @@ type DictationRun struct {
 	lastTextAt         time.Time
 	postWordTimeoutMs  int64
 	initialWakeMs      int64
+	sharedAudioCtx     bool
+	sharedMedia        bool
+	wsReady            bool
+	pendingAudio       [][]byte
 	socket             js.Value
 	audioCtx           js.Value
 	media              js.Value
@@ -110,8 +114,10 @@ type WakeRun struct {
 type VoiceController struct {
 	mu sync.Mutex
 
-	uiState     VoiceUIState
-	onUIChange  func(VoiceUIState)
+	uiState       VoiceUIState
+	lastEmittedUI VoiceUIState
+	hasEmittedUI  bool
+	onUIChange    func(VoiceUIState)
 	onPromptSet func(string)
 	onSubmit    func(promptText string, cutOffFirst bool)
 	onCutOff    func()
@@ -147,10 +153,16 @@ func NewVoiceController() *VoiceController {
 }
 
 func (vc *VoiceController) emitUI() {
-	if vc.onUIChange != nil {
-		snap := vc.uiState
-		go vc.onUIChange(snap)
+	if vc.onUIChange == nil {
+		return
 	}
+	snap := vc.uiState
+	if vc.hasEmittedUI && snap == vc.lastEmittedUI {
+		return
+	}
+	vc.lastEmittedUI = snap
+	vc.hasEmittedUI = true
+	go vc.onUIChange(snap)
 }
 
 func (vc *VoiceController) SetSpeechDucked(ducked bool, immediate bool) {
@@ -784,7 +796,7 @@ func (vc *VoiceController) startWakeListening() {
 	gate := domain.NewWakeGate(sr)
 
 	source := audioCtx.Call("createMediaStreamSource", media)
-	proc := audioCtx.Call("createScriptProcessor", 2048, 1, 1)
+	proc := audioCtx.Call("createScriptProcessor", 1024, 1, 1)
 	gain := audioCtx.Call("createGain")
 	gain.Get("gain").Set("value", 0)
 
@@ -806,17 +818,16 @@ func (vc *VoiceController) startWakeListening() {
 	vc.syncWakeSensitivityLocked()
 	vc.mu.Unlock()
 
+	rawBuf := make([]byte, 1024*4)
+	sampleBuf := make([]float32, 1024)
 	w.procCb = js.FuncOf(func(this js.Value, args []js.Value) any {
 		if w.cancelled || w.paused || ws.Get("readyState").Int() != 1 {
 			return nil
 		}
 		inBuf := args[0].Get("inputBuffer").Call("getChannelData", 0)
-		n := inBuf.Get("length").Int()
-		samples := make([]float32, n)
-		for i := 0; i < n; i++ {
-			samples[i] = float32(inBuf.Index(i).Float())
-		}
-		evts := gate.Process(samples)
+		rawBuf = copyFloat32ArrayBytes(inBuf, rawBuf)
+		sampleBuf = domain.DecodeFloat32LE(rawBuf, sampleBuf)
+		evts := gate.Process(sampleBuf)
 		for _, ev := range evts {
 			switch ev.Type {
 			case "gate_open":
@@ -954,7 +965,7 @@ func (vc *VoiceController) CancelDictation(restoreDucked bool) {
 	vc.mu.Unlock()
 	if hasWake {
 		go func() {
-			time.Sleep(320 * time.Millisecond)
+			time.Sleep(180 * time.Millisecond)
 			vc.mu.Lock()
 			if vc.dictation == nil && vc.wake != nil && !vc.wake.cancelled {
 				vc.setWakePausedLocked(false)
@@ -980,6 +991,7 @@ func (d *DictationRun) closeResources() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.cancelled = true
+	d.pendingAudio = nil
 	if d.stopTicker != nil {
 		select {
 		case <-d.stopTicker:
@@ -997,13 +1009,13 @@ func (d *DictationRun) closeResources() {
 	if !d.gain.IsUndefined() && !d.gain.IsNull() {
 		d.gain.Call("disconnect")
 	}
-	if !d.media.IsUndefined() && !d.media.IsNull() {
+	if !d.sharedMedia && !d.media.IsUndefined() && !d.media.IsNull() {
 		tracks := d.media.Call("getTracks")
 		for i := 0; i < tracks.Get("length").Int(); i++ {
 			tracks.Index(i).Call("stop")
 		}
 	}
-	if !d.audioCtx.IsUndefined() && !d.audioCtx.IsNull() {
+	if !d.sharedAudioCtx && !d.audioCtx.IsUndefined() && !d.audioCtx.IsNull() {
 		d.audioCtx.Call("close")
 	}
 	if !d.socket.IsUndefined() && !d.socket.IsNull() {
@@ -1085,26 +1097,117 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 		vc.onPromptSet(d.combinedText())
 	}
 
-	acCtor := js.Global().Get("AudioContext")
-	if acCtor.IsUndefined() {
-		acCtor = js.Global().Get("webkitAudioContext")
+	// Reuse the already-open wake AudioContext & MediaStream when available so
+	// wake-triggered dictation skips a 300-900ms second getUserMedia + AudioContext init!
+	var audioCtx, media js.Value
+	vc.mu.Lock()
+	if vc.wake != nil && !vc.wake.cancelled &&
+		!vc.wake.audioCtx.IsUndefined() && !vc.wake.audioCtx.IsNull() &&
+		!vc.wake.media.IsUndefined() && !vc.wake.media.IsNull() {
+		audioCtx = vc.wake.audioCtx
+		media = vc.wake.media
+		d.sharedAudioCtx = true
+		d.sharedMedia = true
 	}
-	audioCtx := acCtor.New()
+	vc.mu.Unlock()
+
+	if audioCtx.IsUndefined() || audioCtx.IsNull() {
+		acCtor := js.Global().Get("AudioContext")
+		if acCtor.IsUndefined() {
+			acCtor = js.Global().Get("webkitAudioContext")
+		}
+		audioCtx = acCtor.New()
+		_, _ = awaitPromise(audioCtx.Call("resume"))
+		if d.cancelled {
+			return
+		}
+	}
 	d.audioCtx = audioCtx
-	_, _ = awaitPromise(audioCtx.Call("resume"))
-	if d.cancelled {
-		return
-	}
 	sr := int(audioCtx.Get("sampleRate").Float())
 	if sr <= 0 {
 		sr = 48000
 	}
+
+	if media.IsUndefined() || media.IsNull() {
+		constraints := js.Global().Get("Object").New()
+		audioCfg := js.Global().Get("Object").New()
+		audioCfg.Set("channelCount", 1)
+		audioCfg.Set("echoCancellation", true)
+		audioCfg.Set("noiseSuppression", true)
+		constraints.Set("audio", audioCfg)
+		constraints.Set("video", false)
+		var err error
+		media, err = awaitPromise(js.Global().Get("navigator").Get("mediaDevices").Call("getUserMedia", constraints))
+		if err != nil {
+			vc.CancelDictation(true)
+			if vc.onError != nil {
+				vc.onError("Microphone access denied: " + err.Error())
+			}
+			return
+		}
+		if d.cancelled {
+			tracks := media.Call("getTracks")
+			for i := 0; i < tracks.Get("length").Int(); i++ {
+				tracks.Index(i).Call("stop")
+			}
+			return
+		}
+	}
+	d.media = media
 
 	// Open WebSocket and attach all event listeners synchronously (no awaits in between)
 	// so the immediate "session.created" handshake frame is never missed.
 	ws := js.Global().Get("WebSocket").New(buildWSURL("/api/voice/stt/realtime"))
 	ws.Set("binaryType", "arraybuffer")
 	d.socket = ws
+
+	// Start capturing microphone audio immediately (buffering frames while the ~15ms
+	// STT WebSocket handshake completes) so initial syllables after "Computer" are never clipped!
+	source := audioCtx.Call("createMediaStreamSource", media)
+	proc := audioCtx.Call("createScriptProcessor", 1024, 1, 1)
+	gain := audioCtx.Call("createGain")
+	gain.Get("gain").Set("value", 0)
+	d.source = source
+	d.processor = proc
+	d.gain = gain
+
+	rawBuf := make([]byte, 1024*4)
+	sampleBuf := make([]float32, 1024)
+	pcmBuf := make([]byte, 1024*2)
+	d.procCb = js.FuncOf(func(this js.Value, args []js.Value) any {
+		if d.cancelled {
+			return nil
+		}
+		d.mu.Lock()
+		ph := d.phase
+		ready := d.wsReady
+		d.mu.Unlock()
+		if ph != "recording" && ph != "connecting" {
+			return nil
+		}
+		inBuf := args[0].Get("inputBuffer").Call("getChannelData", 0)
+		rawBuf = copyFloat32ArrayBytes(inBuf, rawBuf)
+		sampleBuf = domain.DecodeFloat32LE(rawBuf, sampleBuf)
+		pcmBuf = domain.EncodeFloat32ToPCM16Into(sampleBuf, pcmBuf)
+		if ready && ws.Get("readyState").Int() == 1 {
+			u8 := js.Global().Get("Uint8Array").New(len(pcmBuf))
+			js.CopyBytesToJS(u8, pcmBuf)
+			ws.Call("send", u8.Get("buffer"))
+		} else {
+			d.mu.Lock()
+			if !d.wsReady && len(d.pendingAudio) < 64 {
+				cp := make([]byte, len(pcmBuf))
+				copy(cp, pcmBuf)
+				d.pendingAudio = append(d.pendingAudio, cp)
+			}
+			d.mu.Unlock()
+		}
+		return nil
+	})
+	proc.Set("onaudioprocess", d.procCb)
+	source.Call("connect", proc)
+	proc.Call("connect", gain)
+	gain.Call("connect", audioCtx.Get("destination"))
 
 	readyCh := make(chan error, 1)
 	d.onMsgCb = js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -1216,68 +1319,34 @@ func (vc *VoiceController) StartDictation(fromWake, autoSend, duckedBargeIn bool
 		return
 	}
 
-	constraints := js.Global().Get("Object").New()
-	audioCfg := js.Global().Get("Object").New()
-	audioCfg.Set("channelCount", 1)
-	audioCfg.Set("echoCancellation", true)
-	audioCfg.Set("noiseSuppression", true)
-	constraints.Set("audio", audioCfg)
-	constraints.Set("video", false)
-	media, err := awaitPromise(js.Global().Get("navigator").Get("mediaDevices").Call("getUserMedia", constraints))
-	if err != nil {
-		vc.CancelDictation(true)
-		if vc.onError != nil {
-			vc.onError("Microphone access denied: " + err.Error())
-		}
-		return
-	}
-	d.media = media
-	source := audioCtx.Call("createMediaStreamSource", media)
-	proc := audioCtx.Call("createScriptProcessor", 2048, 1, 1)
-	gain := audioCtx.Call("createGain")
-	gain.Get("gain").Set("value", 0)
-	d.source = source
-	d.processor = proc
-	d.gain = gain
-
-	d.procCb = js.FuncOf(func(this js.Value, args []js.Value) any {
-		if d.cancelled || d.phase != "recording" || ws.Get("readyState").Int() != 1 {
-			return nil
-		}
-		inBuf := args[0].Get("inputBuffer").Call("getChannelData", 0)
-		n := inBuf.Get("length").Int()
-		samples := make([]float32, n)
-		for i := 0; i < n; i++ {
-			samples[i] = float32(inBuf.Index(i).Float())
-		}
-		pcm := domain.EncodeFloat32ToPCM16(samples)
-		u8 := js.Global().Get("Uint8Array").New(len(pcm))
-		js.CopyBytesToJS(u8, pcm)
-		ws.Call("send", u8.Get("buffer"))
-		return nil
-	})
-	proc.Set("onaudioprocess", d.procCb)
-	source.Call("connect", proc)
-	proc.Call("connect", gain)
-	gain.Call("connect", audioCtx.Get("destination"))
-
 	d.mu.Lock()
+	queued := d.pendingAudio
+	d.pendingAudio = nil
+	d.wsReady = true
 	d.phase = "recording"
 	d.startedAt = time.Now()
 	d.lastTextAt = time.Now()
 	d.mu.Unlock()
 
+	if ws.Get("readyState").Int() == 1 {
+		for _, chunk := range queued {
+			u8 := js.Global().Get("Uint8Array").New(len(chunk))
+			js.CopyBytesToJS(u8, chunk)
+			ws.Call("send", u8.Get("buffer"))
+		}
+	}
+
 	vc.mu.Lock()
 	vc.uiState.Phase = "recording"
 	if d.duckedBargeIn {
 		vc.uiState.Label = fmt.Sprintf("“%s” heard — audio ducked", strings.Title(d.wakeWord))
-		vc.uiState.Detail = `Speak to interrupt (2s pause sends), or say "never mind" / Esc to resume`
+		vc.uiState.Detail = `Speak to interrupt (1.3s pause sends), or say "never mind" / Esc to resume`
 	} else if d.fromWake {
 		vc.uiState.Label = fmt.Sprintf("“%s” heard — listening…", strings.Title(d.wakeWord))
-		vc.uiState.Detail = "Speak now — auto-sends 2s after your last word"
+		vc.uiState.Detail = "Speak now — auto-sends 1.3s after your last word"
 	} else {
 		vc.uiState.Label = "Listening…"
-		vc.uiState.Detail = "Live dictation — auto-finishes 2s after your last word"
+		vc.uiState.Detail = "Live dictation — auto-finishes 1.3s after your last word"
 	}
 	vc.emitUI()
 	vc.mu.Unlock()
@@ -1328,14 +1397,20 @@ func (vc *VoiceController) runCooldownLoop(d *DictationRun) {
 				}
 				showCooldown := (hasText && quietMs >= 180) || (!hasText && quietMs >= 1000)
 				progress := float64(remMs) / float64(activeTimeout)
+				// Smoothly animate the fuse bar in-place on DOM without full-App VDOM re-renders!
+				if showCooldown {
+					updateCooldownBarDOM(progress)
+				}
+				// Quantize displayed remaining time to 0.1s increments so GWC only re-renders
+				// when visible text or flags actually change (instead of 16fps full-App redraws).
+				tenthsMs := ((remMs + 50) / 100) * 100
 				vc.mu.Lock()
 				vc.uiState.ElapsedSec = elapsedSec
 				vc.uiState.CooldownActive = showCooldown
-				vc.uiState.CooldownProgress = progress
-				vc.uiState.CooldownRemainMs = remMs
+				vc.uiState.CooldownRemainMs = tenthsMs
 				vc.uiState.CooldownImminent = showCooldown && remMs <= 650
 				if showCooldown {
-					secStr := fmt.Sprintf("%.1fs", float64(remMs)/1000.0)
+					secStr := fmt.Sprintf("%.1fs", float64(tenthsMs)/1000.0)
 					if ducked {
 						if hasText {
 							vc.uiState.Detail = "Interrupting in " + secStr + " — keep talking to reset"
@@ -1386,7 +1461,7 @@ func (vc *VoiceController) StopDictationCommit() {
 	if !ws.IsUndefined() && !ws.IsNull() && ws.Get("readyState").Int() == 1 {
 		ws.Call("send", `{"type":"input_audio_buffer.commit"}`)
 		go func() {
-			time.Sleep(900 * time.Millisecond)
+			time.Sleep(450 * time.Millisecond)
 			d.mu.Lock()
 			still := !d.cancelled && d.phase == "finishing"
 			finalTxt := d.combinedText()
@@ -1416,7 +1491,7 @@ func (vc *VoiceController) finalizeCommittedDictation(d *DictationRun, fullText 
 	vc.mu.Unlock()
 	if hasWake {
 		go func() {
-			time.Sleep(320 * time.Millisecond)
+			time.Sleep(180 * time.Millisecond)
 			vc.mu.Lock()
 			if vc.dictation == nil && vc.wake != nil && !vc.wake.cancelled {
 				vc.setWakePausedLocked(false)

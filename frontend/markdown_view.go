@@ -123,8 +123,22 @@ func miniTabCls(active bool) string {
 	return "mini-btn"
 }
 
-func renderMarkdownBlocks(src string) ui.Node {
+var markdownParseCache = map[string][]domain.MarkdownBlock{}
+
+func parseMarkdownCached(src string) []domain.MarkdownBlock {
+	if blocks, ok := markdownParseCache[src]; ok {
+		return blocks
+	}
+	if len(markdownParseCache) >= 256 {
+		clear(markdownParseCache)
+	}
 	blocks := domain.ParseMarkdown(src)
+	markdownParseCache[src] = blocks
+	return blocks
+}
+
+func renderMarkdownBlocks(src string) ui.Node {
+	blocks := parseMarkdownCached(src)
 	if len(blocks) == 0 {
 		return Div(ClassStr("md-body"), P(src))
 	}

@@ -6,6 +6,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -129,7 +130,7 @@ func App() ui.Node {
 		localStorageSet(storageThreadsKey, domain.MarshalThreads(next))
 	}
 
-	upsertThread := func(updated domain.Thread) {
+	replaceThreadSlice := func(updated domain.Thread) []domain.Thread {
 		cur := threads.Get()
 		next := make([]domain.Thread, len(cur))
 		found := false
@@ -144,7 +145,18 @@ func App() ui.Node {
 		if !found {
 			next = append([]domain.Thread{updated}, next...)
 		}
-		saveThreads(next)
+		return next
+	}
+
+	upsertThread := func(updated domain.Thread) {
+		saveThreads(replaceThreadSlice(updated))
+		scrollElementToBottom("chat-scroll")
+	}
+
+	// Fast in-memory thread update during token streaming (avoids marshaling all
+	// threads + base64 images synchronously to localStorage 20 times per second).
+	upsertThreadLive := func(updated domain.Thread) {
+		threads.Set(replaceThreadSlice(updated))
 		scrollElementToBottom("chat-scroll")
 	}
 
@@ -229,7 +241,8 @@ func App() ui.Node {
 			autoLoadRequested.Set(true)
 		}
 		sharedRunner.Run(t, st, composerOpts.Get(), memorySummary.Get(), browserState.Get(), sharedVoice, ChatCallbacks{
-			OnThreadUpdate: upsertThread,
+			OnThreadUpdate:     upsertThread,
+			OnThreadLiveUpdate: upsertThreadLive,
 			OnBrowserOpen: func(bs domain.BrowserState) {
 				browserOpen.Set(true)
 				browserState.Set(bs)
@@ -381,6 +394,7 @@ func App() ui.Node {
 		go func() {
 			ticker := time.NewTicker(2500 * time.Millisecond)
 			defer ticker.Stop()
+			var lastStatusJSON string
 			for {
 				select {
 				case <-done:
@@ -388,7 +402,12 @@ func App() ui.Node {
 				case <-ticker.C:
 					var next domain.StudioStatus
 					if err := httpJSON(http.MethodGet, "/api/status", nil, &next); err == nil {
-						status.Set(next)
+						raw, _ := json.Marshal(next)
+						s := string(raw)
+						if s != lastStatusJSON {
+							lastStatusJSON = s
+							status.Set(next)
+						}
 					}
 				}
 			}
@@ -781,7 +800,7 @@ func App() ui.Node {
 			)),
 			Span(ClassStr("voice-timer"), fmt.Sprintf("%d:%02d", vui.ElapsedSec/60, vui.ElapsedSec%60)),
 			Button(ClassStr("voice-cancel"), Type("button"), OnClick(func() { sharedVoice.CancelDictation(true) }), cancelLabel),
-			Div(ClassStr("voice-cooldown-track"), Div(ClassStr("voice-cooldown-fill"), Style(map[string]string{"transform": fillScale}))),
+			Div(ClassStr("voice-cooldown-track"), Div(ID("voice-cooldown-fill"), ClassStr("voice-cooldown-fill"), Style(map[string]string{"transform": fillScale}))),
 		)
 	}
 
