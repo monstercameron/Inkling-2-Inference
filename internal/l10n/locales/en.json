@@ -98,7 +98,12 @@
     "stopListening": "Stop reading aloud",
     "ttft": "First token {seconds} s",
     "tps": "{rate} tokens/s",
-    "tts": "Speech {seconds} s ({engine})"
+    "tts": "Speech {seconds} s ({engine})",
+    "toolRepeat": {
+      "plural": "count",
+      "one": "ran once",
+      "other": "ran {count} times"
+    }
   },
   "starters": {
     "heading": "Ideas to get started",
@@ -246,7 +251,15 @@
     "code": "Code",
     "reload": "Reload",
     "presetLoading": "Loading the “{name}” app…",
-    "presetError": "Couldn't load the “{name}” app: {error}"
+    "presetError": "Couldn't load the “{name}” app: {error}",
+    "building": "Building your app…",
+    "buildingChart": "Drawing your chart…",
+    "buildingSub": "Inkling is writing the code",
+    "buildLines": {
+      "plural": "count",
+      "one": "{count} line",
+      "other": "{count} lines"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -412,5 +425,55 @@
     "wakeTimeout": "The wake-word engine didn't respond in time.",
     "asrTimeout": "Local speech recognition didn't become ready in time.",
     "loadFailed": "Inkling couldn't wake up."
+  },
+  "mobile": {
+    "conn.online": "Connected",
+    "conn.checking": "Connecting…",
+    "conn.offline": "You're offline",
+    "conn.offlineBody": "Inkling reconnects when your phone is back online.",
+    "conn.unreachable": "Can't reach your laptop",
+    "conn.retryIn": "Trying again in {seconds} s.",
+    "conn.retryNow": "Retry now",
+    "conn.laptopOffline": "Inkling isn't running on your laptop",
+    "conn.laptopOfflineBody": "Start it from here. It takes a few seconds.",
+    "conn.wake": "Start Inkling",
+    "conn.waking": "Starting…",
+    "conn.signedOut": "Signed out",
+    "pair.title": "Connect to your laptop",
+    "pair.body": "Enter the 8-digit code from Inkling Remote on your laptop. Your chats stay on this phone.",
+    "pair.codeLabel": "Sign-in code",
+    "pair.connect": "Connect",
+    "pair.connecting": "Connecting…",
+    "pair.wrong": "That code didn't match. Check the code on your laptop.",
+    "pair.rateLimited": "Too many attempts. Try again in a minute.",
+    "pair.unreachable": "Couldn't reach your laptop. Check that Inkling Remote is running and you're on the right network.",
+    "pair.hint": "On the laptop, open Inkling Remote's setup page and choose “Show phone sign-in code”.",
+    "nav.label": "Main navigation",
+    "nav.chats": "Chats",
+    "nav.settings": "Settings",
+    "chats.title": "Chats",
+    "chats.new": "New chat",
+    "chats.empty": "No conversations yet",
+    "chats.emptyBody": "Start one below. Conversations are saved on this phone.",
+    "chats.noMessages": "No messages yet",
+    "chats.options": "Options for {title}",
+    "chats.delete": "Delete",
+    "chat.back": "Back to chats",
+    "chat.offlineQueued": "Not connected. Your message is still in the box. Send it once you're back online.",
+    "settings.laptop": "Laptop",
+    "settings.connection": "Connection",
+    "settings.model": "Model",
+    "settings.address": "Address",
+    "settings.autoSpeak": "Read replies aloud",
+    "settings.autoSpeakDesc": "Inkling speaks each reply as it arrives.",
+    "settings.wake": "Wake word",
+    "settings.wakeDesc": "Listen for “{word}” while the app is open.",
+    "settings.voiceUnavailable": "Voice isn't available on the laptop right now.",
+    "settings.phone": "This phone",
+    "settings.privacy": "Conversations are stored only on this phone. Messages travel to your laptop through Inkling Remote.",
+    "settings.signOut": "Sign out",
+    "settings.version": "Inkling Remote {version}",
+    "toast.signedOut": "Signed out of your laptop",
+    "toast.chatDeleted": "Conversation deleted"
   }
 }

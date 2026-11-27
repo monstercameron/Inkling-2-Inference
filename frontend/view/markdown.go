@@ -1,7 +1,8 @@
 package view
 
 import (
-	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -32,32 +33,43 @@ func inlineSpans(tr Loc, spans []domain.InlineSpan) []ui.Node {
 	})
 }
 
-type mdBlock struct {
-	Index int
-	Block domain.MarkdownBlock
-}
-
 // RenderMarkdown renders pre-parsed blocks. It creates no handlers itself
 // (it runs inside MessageItem); every interactive block is a keyed component.
 func RenderMarkdown(tr Loc, blocks []domain.MarkdownBlock, raw string, onCopy CopyFunc, loadPreset func(string, func(string, error))) ui.Node {
+	return RenderMarkdownLive(tr, blocks, raw, onCopy, loadPreset, false)
+}
+
+// appletBuilding reports whether b is an applet still being streamed.
+func appletBuilding(b domain.MarkdownBlock, streaming bool) bool {
+	return streaming && b.Open && b.Kind == domain.BlockApplet
+}
+
+// RenderMarkdownLive is RenderMarkdown for a reply that may still be
+// streaming: an applet whose code has not finished arriving shows its code
+// flowing in under a "building" veil instead of a half-written preview.
+func RenderMarkdownLive(tr Loc, blocks []domain.MarkdownBlock, raw string, onCopy CopyFunc, loadPreset func(string, func(string, error)), streaming bool) ui.Node {
 	if len(blocks) == 0 {
 		return Div(ClassStr("md"), P(raw))
 	}
-	rows := make([]mdBlock, 0, len(blocks))
-	for i, b := range blocks {
-		rows = append(rows, mdBlock{Index: i, Block: b})
-	}
-	return Div(ClassStr("md"), MapKeyed(rows, func(r mdBlock) any { return fmt.Sprintf("%d-%d", r.Index, r.Block.Kind) }, func(r mdBlock) ui.Node {
-		b := r.Block
+	return Div(ClassStr("md"), MapKeyedIndexed(blocks, func(i int, b domain.MarkdownBlock) any {
+		// The building card and the finished card are different components.
+		return strconv.Itoa(i) + "-" + strconv.Itoa(int(b.Kind)) + pick(appletBuilding(b, streaming), "-building", "")
+	}, func(_ int, b domain.MarkdownBlock) ui.Node {
+		if appletBuilding(b, streaming) {
+			return ui.CreateElement(AppletBuilding, appletProps{Lang: b.Lang, Raw: b.Raw})
+		}
 		switch b.Kind {
 		case domain.BlockHeading:
 			// Message headings sit under the per-message h3, so start at h4.
 			spans := inlineSpans(tr, b.Spans)
-			return Switch(b.Level,
-				Case(1, H4(ClassStr("md-h1"), spans)),
-				Case(2, H5(ClassStr("md-h2"), spans)),
-				Default(H6(ClassStr("md-h3"), spans)),
-			)
+			switch b.Level {
+			case 1:
+				return H4(ClassStr("md-h1"), spans)
+			case 2:
+				return H5(ClassStr("md-h2"), spans)
+			default:
+				return H6(ClassStr("md-h3"), spans)
+			}
 		case domain.BlockParagraph:
 			return P(inlineSpans(tr, b.Spans))
 		case domain.BlockQuote:
@@ -66,7 +78,10 @@ func RenderMarkdown(tr Loc, blocks []domain.MarkdownBlock, raw string, onCopy Co
 			return Hr()
 		case domain.BlockList:
 			items := Map(b.Items, func(it []domain.InlineSpan) ui.Node { return Li(inlineSpans(tr, it)) })
-			return IfElse(b.Ordered, Ol(items), Ul(items))
+			if b.Ordered {
+				return Ol(items)
+			}
+			return Ul(items)
 		case domain.BlockTable:
 			return ui.CreateElement(MarkdownTable, mdTableProps{Block: b, OnCopy: onCopy})
 		case domain.BlockCode:
@@ -74,7 +89,7 @@ func RenderMarkdown(tr Loc, blocks []domain.MarkdownBlock, raw string, onCopy Co
 		case domain.BlockApplet:
 			return ui.CreateElement(AppletCard, appletProps{Lang: b.Lang, Raw: b.Raw, OnCopy: onCopy})
 		case domain.BlockAppletPreset:
-			return ui.CreateElement(PresetAppletCard, presetProps{Name: b.PresetName, Load: loadPreset, OnCopy: onCopy})
+			return ui.CreateElement(PresetAppletCard, presetProps{Name: b.PresetName, Config: b.PresetArgs, Load: loadPreset, OnCopy: onCopy})
 		}
 		return nil
 	}))
@@ -83,6 +98,15 @@ func RenderMarkdown(tr Loc, blocks []domain.MarkdownBlock, raw string, onCopy Co
 type mdTableProps struct {
 	Block  domain.MarkdownBlock
 	OnCopy CopyFunc
+}
+
+// Keep a snapshot of cell strings: RenderMarkdown also accepts blocks from
+// callers that reuse their row slices or supply a display table without Raw.
+type tableMarkup struct {
+	headers   []string
+	rows      [][]string
+	linkLabel string
+	node      ui.Node
 }
 
 // MarkdownTable renders a GFM table with a copy-as-Markdown action.
@@ -95,6 +119,24 @@ func MarkdownTable(p mdTableProps) ui.Node {
 	if copied {
 		copyLabel, copyIcon = tr.T("chat.copied"), "check"
 	}
+	cache := ui.UseRef[*tableMarkup](nil)
+	table := cache.Get()
+	linkLabel := tr.T("common.opensNewTab")
+	if table == nil || table.linkLabel != linkLabel || !slices.Equal(table.headers, b.Headers) || !slices.EqualFunc(table.rows, b.Rows, slices.Equal[[]string]) {
+		table = &tableMarkup{linkLabel: linkLabel, headers: slices.Clone(b.Headers), rows: make([][]string, len(b.Rows))}
+		for i, row := range b.Rows {
+			table.rows[i] = slices.Clone(row)
+		}
+		table.node = Table(
+			Thead(Tr(Map(b.Headers, func(h string) ui.Node {
+				return Th(Attr("scope", "col"), inlineSpans(tr, domain.ParseInline(h)))
+			}))),
+			Tbody(Map(b.Rows, func(row []string) ui.Node {
+				return Tr(Map(row, func(cell string) ui.Node { return Td(inlineSpans(tr, domain.ParseInline(cell))) }))
+			})),
+		)
+		cache.Set(table)
+	}
 	return Figure(ClassStr("md-table"),
 		Div(ClassStr("block-head"),
 			Span(ClassStr("block-label"), Icon("apps"), Span(summary)),
@@ -105,14 +147,7 @@ func MarkdownTable(p mdTableProps) ui.Node {
 			}, ClassStr(ClassNames("icon-btn icon-btn-sm", When(copied, "is-success")))),
 		),
 		Div(ClassStr("table-scroll"), TabIndex(0), Role("region"), AriaLabel(summary),
-			Table(
-				Thead(Tr(Map(b.Headers, func(h string) ui.Node {
-					return Th(Attr("scope", "col"), inlineSpans(tr, domain.ParseInline(h)))
-				}))),
-				Tbody(Map(b.Rows, func(row []string) ui.Node {
-					return Tr(Map(row, func(cell string) ui.Node { return Td(inlineSpans(tr, domain.ParseInline(cell))) }))
-				})),
-			)),
+			table.node),
 	)
 }
 
@@ -151,7 +186,53 @@ func CodeBlock(p codeBlockProps) ui.Node {
 type appletProps struct {
 	Lang   string
 	Raw    string
+	Config string
 	OnCopy CopyFunc
+}
+
+// buildTailLines is how many of the newest code lines the building card shows.
+const buildTailLines = 18
+
+type buildLine struct {
+	N    int
+	Text string
+}
+
+// AppletBuilding is an applet whose code is still streaming in: the newest
+// lines flow up under a blur, with a spinner and what is being built. It owns
+// no handlers; when the fence closes it is replaced by AppletCard.
+func AppletBuilding(p appletProps) ui.Node {
+	tr := UseTr()
+	count := strings.Count(p.Raw, "\n") + 1
+	rows := make([]buildLine, min(count, buildTailLines))
+	end := len(p.Raw)
+	for i := len(rows) - 1; i >= 0; i-- {
+		start := strings.LastIndexByte(p.Raw[:end], '\n') + 1
+		rows[i] = buildLine{N: count - len(rows) + i, Text: p.Raw[start:end]}
+		end = start - 1
+	}
+	title, icon, doing := tr.T("md.applet"), "apps", tr.T("md.building")
+	if p.Lang == "chart" {
+		title, icon, doing = tr.T("md.chart"), "gauge", tr.T("md.buildingChart")
+	}
+	return Figure(ClassStr("applet is-building"), AriaBusy(true),
+		Div(ClassStr("block-head"),
+			Span(ClassStr("block-label"), Icon(icon), Span(title)),
+			Span(ClassStr("build-count"), tr.T("md.buildLines", Args{"count": count})),
+		),
+		Div(ClassStr("applet-build"),
+			Pre(ClassStr("applet-build-code"), AriaHidden(true),
+				MapKeyed(rows, func(l buildLine) any { return l.N }, func(l buildLine) ui.Node {
+					return Span(ClassStr("build-line"), l.Text)
+				}),
+			),
+			Div(ClassStr("applet-build-veil"), Role("status"),
+				Span(ClassStr("build-spinner"), AriaHidden(true)),
+				Strong(ClassStr("build-title"), doing),
+				Span(ClassStr("build-sub"), tr.T("md.buildingSub")),
+			),
+		),
+	)
 }
 
 // AppletCard previews sandboxed applets and charts.
@@ -169,6 +250,7 @@ func AppletCard(p appletProps) ui.Node {
 		return Button(ClassStr(ClassNames("seg-btn", When(on, "is-active"))), Type("button"), AriaPressed(on),
 			OnClick(func() { mode.Set(id) }), Icon(icon), Span(tr.T(key)))
 	}
+	srcdoc := ui.UseMemo(func() string { return domain.BuildAppletSrcDocWithConfig(p.Raw, p.Lang, p.Config) }, p.Raw, p.Lang, p.Config)
 	return Figure(ClassStr("applet"),
 		Div(ClassStr("block-head"),
 			Span(ClassStr("block-label"), Icon(icon), Span(title)),
@@ -177,17 +259,17 @@ func AppletCard(p appletProps) ui.Node {
 			IconButton("refresh", tr.T("md.reload"), func() { rev.Set(rev.Get() + 1) }, ClassStr("icon-btn icon-btn-sm")),
 			IconButton("copy", tr.T("md.copyCode"), func() { p.OnCopy(p.Raw) }, ClassStr("icon-btn icon-btn-sm")),
 		),
-		IfElse(mode.Get() == "code",
-			Pre(TabIndex(0), Code(p.Raw)),
-			Iframe(ClassStr("applet-frame"), Attr("sandbox", "allow-scripts"),
-				Attr("srcdoc", domain.BuildAppletSrcDoc(p.Raw, p.Lang)), Attr("title", title),
-				Attr("loading", "lazy"), Data("rev", fmt.Sprint(rev.Get()))),
-		),
+		ui.If(mode.Get() == "code", func() ui.Node { return Pre(TabIndex(0), Code(p.Raw)) }, func() ui.Node {
+			return Iframe(ClassStr("applet-frame"), Attr("sandbox", "allow-scripts"),
+				Attr("srcdoc", srcdoc), Attr("title", title),
+				Attr("loading", "lazy"), Data("rev", strconv.Itoa(rev.Get())))
+		}),
 	)
 }
 
 type presetProps struct {
 	Name   string
+	Config string
 	Load   func(name string, done func(string, error))
 	OnCopy CopyFunc
 }
@@ -215,14 +297,11 @@ func PresetAppletCard(p presetProps) ui.Node {
 		flag.Store(true)
 		return func() { flag.Store(false) }
 	}, true)
-	if p.Name != "" && p.Load != nil && html.Get() == "" && presetHTML.get(p.Name) == "" && loadedName.Get() != p.Name {
+	if p.Name != "" && p.Load != nil && html.Get() == "" && cached == "" && loadedName.Get() != p.Name {
 		loadedName.Set(p.Name)
 		name := p.Name
 		flag := alive.Get()
-		p.Load(name, func(h string, err error) {
-			if err == nil {
-				presetHTML.set(name, h)
-			}
+		presetHTML.load(name, p.Load, func(h string, err error) {
 			if !flag.Load() {
 				return
 			}
@@ -236,14 +315,18 @@ func PresetAppletCard(p presetProps) ui.Node {
 	}
 	cur := html.Get()
 	if cur == "" {
-		cur = presetHTML.get(p.Name)
+		cur = cached
 	}
-	return Div(ClassStr("preset-applet"), Cond(
-		Match(failed.Get() != "", Div(ClassStr("banner banner-error"), Role("alert"), Icon("alert", "banner-icon"),
-			P(ClassStr("banner-text"), tr.T("md.presetError", Args{"name": p.Name, "error": failed.Get()})))),
-		Match(cur == "", Div(ClassStr("applet-loading"), Role("status"), Icon("spinner", "spin"),
-			Span(tr.T("md.presetLoading", Args{"name": p.Name})))),
-		// Keyed so the switch from loading to loaded mounts the sandboxed iframe cleanly.
-		Otherwise(WithKey(ui.CreateElement(AppletCard, appletProps{Lang: "applet", Raw: cur, OnCopy: p.OnCopy}), "loaded-"+p.Name)),
-	))
+	var content ui.Node
+	switch {
+	case failed.Get() != "":
+		content = Div(ClassStr("banner banner-error"), Role("alert"), Icon("alert", "banner-icon"),
+			P(ClassStr("banner-text"), tr.T("md.presetError", Args{"name": p.Name, "error": failed.Get()})))
+	case cur == "":
+		content = Div(ClassStr("applet-loading"), Role("status"), Icon("spinner", "spin"),
+			Span(tr.T("md.presetLoading", Args{"name": p.Name})))
+	default:
+		content = WithKey(ui.CreateElement(AppletCard, appletProps{Lang: "applet", Raw: cur, Config: p.Config, OnCopy: p.OnCopy}), "loaded-"+p.Name)
+	}
+	return Div(ClassStr("preset-applet"), content)
 }

@@ -32,10 +32,12 @@ func ModelChip(tr Loc, m ModelVM, withGPU bool) ui.Node {
 		Span(ClassStr("status-dot"), AriaHidden(true)),
 		VisuallyHidden(tr.T("model.statusPrefix")),
 		Span(modelLabel(tr, m)),
-		If(withGPU && m.HasGPU && m.State == ModelLoaded, Span(ClassStr("chip-meta"), tr.T("model.gpuShort", Args{
-			"used":  tr.Num(m.GPUUsedGiB, 1),
-			"total": tr.Num(m.GPUTotalGiB, 0),
-		}))),
+		ui.If(withGPU && m.HasGPU && m.State == ModelLoaded, func() ui.Node {
+			return Span(ClassStr("chip-meta"), tr.T("model.gpuShort", Args{
+				"used":  tr.Num(m.GPUUsedGiB, 1),
+				"total": tr.Num(m.GPUTotalGiB, 0),
+			}))
+		}),
 	)
 }
 
@@ -76,7 +78,9 @@ func TopBar(p HeaderProps) ui.Node {
 		),
 		Div(
 			ClassStr("topbar-end"),
-			If(!p.Busy.IsZero(), Span(ClassStr("busy-chip"), Role("status"), Icon("spinner", "spin"), Span(tr.Text(p.Busy)))),
+			ui.If(!p.Busy.IsZero(), func() ui.Node {
+				return Span(ClassStr("busy-chip"), Role("status"), Icon("spinner", "spin"), Span(tr.Text(p.Busy)))
+			}),
 			ModelChip(tr, m, true),
 			If(m.State == ModelUnloaded || m.State == ModelError, ui.CreateElement(wakeButton, wakeButtonProps{
 				Busy: !p.Busy.IsZero(), Small: true, OnClick: p.OnLoadModel,

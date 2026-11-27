@@ -328,7 +328,7 @@ func TestMultiRoundToolCallCollapsedIntoSingleBubble(t *testing.T) {
 		t.Fatalf("submit prompt: %v", err)
 	}
 
-	waitVisible(t, p.Locator(".tool-run.state-done:has-text('memory_save')"), "completed memory_save tool pill")
+	waitVisible(t, p.Locator(".tool-run.state-done .tool-run-name:text-is('Memory save')"), "completed memory_save tool pill")
 	waitVisible(t, p.Locator(".msg-assistant .md:has-text('All set! Your todos have been saved cleanly in one bubble.')"), "final collapsed response")
 
 	asstCount, err := p.Locator("li.msg-assistant").Count()

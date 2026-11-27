@@ -452,6 +452,9 @@ select.input {
 /* ---------- Chat ---------- */
 .chat-layout { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .chat-scroll { flex: 1; overflow-y: auto; scroll-behavior: smooth; overscroll-behavior: contain; padding: 22px 16px 18px; }
+/* Windowed transcripts keep the reader's place themselves (turn + offset);
+   the browser's own anchoring would correct the same shift a second time. */
+.chat-scroll.is-virtual { overflow-anchor: none; }
 .messages { list-style: none; margin: 0 auto; padding: 0; max-width: var(--content-w); display: grid; gap: 22px; }
 .msg { animation: msg-in var(--t-slow) var(--ease-out) both; }
 .msg article { display: flex; gap: 12px; align-items: flex-start; }
@@ -513,7 +516,24 @@ select.input {
   background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2);
   animation: pop-in var(--t-med) var(--ease-spring) both;
 }
-.tool-run .icon { width: 14px; height: 14px; }
+.tool-run .icon { width: 14px; height: 14px; flex: none; }
+.tool-run-text { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.tool-run-name { font-family: var(--font); font-weight: 600; color: var(--text); white-space: nowrap; }
+.tool-run-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; }
+.tool-run-count { flex: none; padding: 0 7px; border-radius: var(--r-full); background: var(--surface-3); color: var(--text-2); font: 600 11.5px/18px var(--font); font-variant-numeric: tabular-nums; }
+/* A failed call reads as a compact card: name, then a two-line, plain-text reason. */
+.tool-run.is-card {
+  flex-basis: 100%; align-items: flex-start; gap: 10px;
+  padding: 9px 12px; border-radius: var(--r-md);
+  font-family: var(--font); font-size: 13px;
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.tool-run.is-card .tool-run-icon { margin-block-start: 2px; }
+.tool-run.is-card .tool-run-text { display: grid; gap: 2px; flex: 1; }
+.tool-run.is-card .tool-run-detail {
+  max-width: none; white-space: normal; color: var(--text-2); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
 .tool-run.state-done .icon { color: var(--ok); }
 .tool-run.state-running { border-color: rgba(94, 234, 212, 0.35); color: var(--text); }
 .tool-run.state-running .icon { color: var(--accent-text); }
@@ -533,7 +553,11 @@ select.input {
 @media (hover: none) { .msg-actions { opacity: 1; transform: none; } }
 .metrics { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .msg.is-speaking .bubble { position: relative; }
-.msg.is-speaking .md { animation: speak-glow 2.4s ease-in-out infinite; border-radius: var(--r-md); }
+/* Reading aloud: a soft accent rail beside the reply, not a ring around it. */
+.msg.is-speaking .bubble::before {
+  content: ""; position: absolute; inset-block: 6px; inset-inline-start: -8px; width: 3px; border-radius: 3px;
+  background: linear-gradient(var(--accent), var(--violet)); animation: speak-rail 1.8s ease-in-out infinite;
+}
 .msg.is-ducked .md { opacity: 0.65; }
 
 /* ---------- Markdown ---------- */
@@ -572,7 +596,52 @@ select.input {
 /* Theme-matched until the sandboxed document paints: no white flash in dark mode. A full
    HTML applet without its own color-scheme still gets an opaque light canvas from the
    browser (color-scheme mismatch), so unstyled pages stay readable. */
-.applet-frame { display: block; width: 100%; height: 440px; border: 0; background: var(--surface-2); }
+/* Applets blend into the reply: no box around them, a slim toolbar on top,
+   and the app below at its own height (it reports its size; nothing scrolls
+   or clips inside). It adopts the page's theme tokens the same way. */
+.applet:not(.is-building) { border: 0; border-radius: 0; background: transparent; box-shadow: none; overflow: visible; display: grid; gap: 8px; }
+.applet:not(.is-building) > .block-head {
+  background: transparent; border: 0; border-block-end: 1px solid var(--line);
+  padding: 0 0 6px; padding-inline: 2px 0; border-radius: 0;
+}
+.applet:not(.is-building) > pre { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); }
+.applet-frame {
+  display: block; width: 100%; height: 160px; border: 0; background: transparent;
+  opacity: 0; transition: height var(--t-med) var(--ease-out), opacity var(--t-slow) var(--ease-out);
+  animation: applet-reveal 0s linear 1.6s forwards; /* shown even if it never reports a size */
+}
+.applet-frame[data-sized] { opacity: 1; animation: none; }
+
+/* Building: the applet's code flows in, blurred, under a spinner. */
+.applet.is-building { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); box-shadow: var(--shadow-1), 0 0 0 3px var(--accent-soft); }
+.build-count { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.applet-build { position: relative; height: 300px; overflow: hidden; background: var(--surface-2); }
+.applet-build-code {
+  position: absolute; inset: 0; margin: 0; padding: 14px 18px;
+  display: flex; flex-direction: column; justify-content: flex-end;
+  font: 12.5px/1.65 var(--mono); color: var(--text-2); white-space: pre; overflow: hidden; direction: ltr; text-align: left;
+  filter: blur(1.4px); opacity: 0.8;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 55%);
+          mask-image: linear-gradient(to bottom, transparent 0%, #000 55%);
+}
+.build-line { display: block; min-height: 1.65em; animation: line-in var(--t-med) var(--ease-out) both; }
+.build-line:last-child::after { content: ""; display: inline-block; width: 7px; height: 1.1em; margin-inline-start: 2px; vertical-align: text-bottom; background: var(--accent); animation: blink 1s steps(2) infinite; }
+.applet-build::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--accent) 10%, transparent) 50%, transparent 70%);
+  background-size: 250% 100%; animation: shimmer 2.4s linear infinite;
+}
+.applet-build-veil {
+  position: absolute; inset: 0; z-index: 1; display: grid; place-content: center; justify-items: center; gap: 6px; text-align: center;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--surface) 82%, transparent), transparent);
+}
+.build-spinner {
+  width: 38px; height: 38px; margin-block-end: 6px; border-radius: 50%;
+  border: 3px solid var(--accent-soft); border-block-start-color: var(--accent);
+  animation: spin 0.85s linear infinite; box-shadow: 0 0 22px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.build-title { font-size: 15px; font-weight: 650; color: var(--text); }
+.build-sub { font-size: 12.5px; color: var(--text-3); }
 .applet-loading { display: inline-flex; gap: 8px; align-items: center; color: var(--text-2); font-size: 14px; }
 
 /* ---------- Empty state & mascot ---------- */
@@ -995,7 +1064,11 @@ select.input {
 @keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 rgba(94, 234, 212, 0.55); } 100% { box-shadow: 0 0 0 9px rgba(94, 234, 212, 0); } }
 @keyframes mic-pulse { 0% { box-shadow: 0 0 0 0 rgba(251, 113, 133, 0.45); } 100% { box-shadow: 0 0 0 12px rgba(251, 113, 133, 0); } }
 @keyframes listen-glow { 0%, 100% { box-shadow: var(--shadow-2), 0 0 0 3px var(--accent-soft); } 50% { box-shadow: var(--shadow-2), 0 0 0 7px var(--accent-soft); } }
-@keyframes speak-glow { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 50% { box-shadow: 0 0 0 6px var(--accent-soft); } }
+@keyframes speak-rail { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+/* Never sized (scripts blocked, e.g. by a stricter page policy): show it at a
+   usable height with its own scrolling, as before. */
+@keyframes applet-reveal { to { opacity: 1; height: 440px; } }
+@keyframes line-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes glow-violet { 0%, 100% { opacity: 0.6; } 50% { opacity: 1; filter: drop-shadow(0 0 6px var(--violet)); } }
 @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes eq { 0%, 100% { transform: scaleY(0.3); } 50% { transform: scaleY(1); } }

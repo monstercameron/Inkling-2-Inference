@@ -98,7 +98,12 @@
     "stopListening": "Dejar de leer en voz alta",
     "ttft": "Primer token {seconds} s",
     "tps": "{rate} tokens/s",
-    "tts": "Voz {seconds} s ({engine})"
+    "tts": "Voz {seconds} s ({engine})",
+    "toolRepeat": {
+      "plural": "count",
+      "one": "se ejecutó una vez",
+      "other": "se ejecutó {count} veces"
+    }
   },
   "starters": {
     "heading": "Ideas para empezar",
@@ -246,7 +251,15 @@
     "code": "Código",
     "reload": "Recargar",
     "presetLoading": "Cargando la app «{name}»…",
-    "presetError": "No se pudo cargar la app «{name}»: {error}"
+    "presetError": "No se pudo cargar la app «{name}»: {error}",
+    "building": "Creando tu app…",
+    "buildingChart": "Dibujando tu gráfico…",
+    "buildingSub": "Inkling está escribiendo el código",
+    "buildLines": {
+      "plural": "count",
+      "one": "{count} línea",
+      "other": "{count} líneas"
+    }
   },
   "settings": {
     "title": "Ajustes",
@@ -412,5 +425,55 @@
     "wakeTimeout": "El motor de la palabra de activación no respondió a tiempo.",
     "asrTimeout": "El reconocimiento de voz local no estuvo listo a tiempo.",
     "loadFailed": "Inkling no pudo despertarse."
+  },
+  "mobile": {
+    "conn.online": "Conectado",
+    "conn.checking": "Conectando…",
+    "conn.offline": "Sin conexión",
+    "conn.offlineBody": "Inkling se volverá a conectar cuando tu teléfono tenga conexión.",
+    "conn.unreachable": "No se puede conectar con tu portátil",
+    "conn.retryIn": "Reintentando en {seconds} s.",
+    "conn.retryNow": "Reintentar ahora",
+    "conn.laptopOffline": "Inkling no se está ejecutando en tu portátil",
+    "conn.laptopOfflineBody": "Inícialo desde aquí. Tarda unos segundos.",
+    "conn.wake": "Iniciar Inkling",
+    "conn.waking": "Iniciando…",
+    "conn.signedOut": "Sesión cerrada",
+    "pair.title": "Conéctate a tu portátil",
+    "pair.body": "Introduce el código de 8 dígitos de Inkling Remote en tu portátil. Tus chats se quedan en este teléfono.",
+    "pair.codeLabel": "Código de acceso",
+    "pair.connect": "Conectar",
+    "pair.connecting": "Conectando…",
+    "pair.wrong": "Ese código no coincide. Revisa el código en tu portátil.",
+    "pair.rateLimited": "Demasiados intentos. Vuelve a intentarlo en un minuto.",
+    "pair.unreachable": "No se pudo conectar con tu portátil. Comprueba que Inkling Remote esté en ejecución y que estés en la red correcta.",
+    "pair.hint": "En el portátil, abre la página de configuración de Inkling Remote y elige «Mostrar código de acceso del teléfono».",
+    "nav.label": "Navegación principal",
+    "nav.chats": "Chats",
+    "nav.settings": "Ajustes",
+    "chats.title": "Chats",
+    "chats.new": "Nuevo chat",
+    "chats.empty": "Aún no hay conversaciones",
+    "chats.emptyBody": "Empieza una abajo. Las conversaciones se guardan en este teléfono.",
+    "chats.noMessages": "Aún no hay mensajes",
+    "chats.options": "Opciones de {title}",
+    "chats.delete": "Eliminar",
+    "chat.back": "Volver a los chats",
+    "chat.offlineQueued": "Sin conexión. Tu mensaje sigue en el cuadro; envíalo cuando vuelvas a tener conexión.",
+    "settings.laptop": "Portátil",
+    "settings.connection": "Conexión",
+    "settings.model": "Modelo",
+    "settings.address": "Dirección",
+    "settings.autoSpeak": "Leer las respuestas en voz alta",
+    "settings.autoSpeakDesc": "Inkling lee cada respuesta a medida que llega.",
+    "settings.wake": "Palabra de activación",
+    "settings.wakeDesc": "Escuchar «{word}» mientras la app está abierta.",
+    "settings.voiceUnavailable": "La voz no está disponible en el portátil ahora mismo.",
+    "settings.phone": "Este teléfono",
+    "settings.privacy": "Las conversaciones se guardan solo en este teléfono. Los mensajes llegan a tu portátil a través de Inkling Remote.",
+    "settings.signOut": "Cerrar sesión",
+    "settings.version": "Inkling Remote {version}",
+    "toast.signedOut": "Sesión cerrada en tu portátil",
+    "toast.chatDeleted": "Conversación eliminada"
   }
 }

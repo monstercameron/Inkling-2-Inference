@@ -179,21 +179,41 @@ func TestReminderManagerCancelSingleAllAndThreadDelete(t *testing.T) {
 }
 
 func TestRefinedReminderSkillAndToolSummaries(t *testing.T) {
-	skills := BuildSkills(ComposerOptions{}, false, false, true, false, false)
-	var found *SkillSpec
-	for i := range skills {
-		if skills[i].Name == "notifications_and_timers" {
-			found = &skills[i]
-			break
-		}
+	skills := BuildSkills(ComposerOptions{}, false, false, true, true, true, true, true, true, false)
+	byName := map[string]SkillSpec{}
+	for _, s := range skills {
+		byName[s.Name] = s
 	}
-	if found == nil {
+	found, ok := byName["notifications_and_timers"]
+	if !ok {
 		t.Fatal("expected notifications_and_timers skill")
 	}
 	for _, kw := range []string{"notify_schedule", "notify_list", "notify_update", "notify_cancel", "already completed", "increases or decreases", "push"} {
 		if !strings.Contains(strings.ToLower(found.Instructions), strings.ToLower(kw)) {
 			t.Fatalf("expected skill instructions to mention %q, got: %s", kw, found.Instructions)
 		}
+	}
+
+	// Verify 3-way split across memory (preference notes), journal (personal notes), and notepad (generic notes)
+	memSkill, ok := byName["user_memory_and_preferences"]
+	if !ok || !strings.Contains(strings.ToLower(memSkill.Instructions), "preference notes") {
+		t.Fatalf("expected preference notes guidance in memory skill, got: %+v", memSkill)
+	}
+	jrnSkill, ok := byName["personal_journal"]
+	if !ok || !strings.Contains(strings.ToLower(jrnSkill.Instructions), "personal notes") || !strings.Contains(jrnSkill.Instructions, "journal_save") {
+		t.Fatalf("expected personal notes guidance in journal skill, got: %+v", jrnSkill)
+	}
+	npSkill, ok := byName["generic_notepad"]
+	if !ok || !strings.Contains(strings.ToLower(npSkill.Instructions), "generic notes") || !strings.Contains(npSkill.Instructions, "notepad_save") {
+		t.Fatalf("expected generic notes guidance in notepad skill, got: %+v", npSkill)
+	}
+	statsSkill, ok := byName["user_prompt_trends"]
+	if !ok || !strings.Contains(statsSkill.Instructions, "stats_trends") || !strings.Contains(statsSkill.Instructions, "```chart") || !strings.Contains(statsSkill.Instructions, "```applet") {
+		t.Fatalf("expected trend visualization examples in stats skill, got: %+v", statsSkill)
+	}
+	mathSkill, ok := byName["code_math_and_algorithms"]
+	if !ok || !strings.Contains(mathSkill.Instructions, "math_calc") || !strings.Contains(mathSkill.Instructions, "math_equation") || !strings.Contains(mathSkill.Instructions, "math_python") {
+		t.Fatalf("expected code math skill with all 3 tools, got: %+v", mathSkill)
 	}
 
 	if ok, s := SummarizeToolResult("notify_schedule", map[string]any{"delay_seconds": 90.0}); !ok || s != "In 1m 30s" {
@@ -204,5 +224,11 @@ func TestRefinedReminderSkillAndToolSummaries(t *testing.T) {
 	}
 	if ok, s := SummarizeToolResult("notify_cancel", map[string]any{"cancelled_count": 1}); !ok || s != "Cancelled reminder" {
 		t.Fatalf("unexpected notify_cancel summary: ok=%v s=%q", ok, s)
+	}
+	if ok, s := SummarizeToolResult("journal_save", map[string]any{"ok": true}); !ok || s != "Saved journal entry" {
+		t.Fatalf("unexpected journal_save summary: ok=%v s=%q", ok, s)
+	}
+	if ok, s := SummarizeToolResult("notepad_list", map[string]any{"count": 3.0}); !ok || s != "3 notes" {
+		t.Fatalf("unexpected notepad_list summary: ok=%v s=%q", ok, s)
 	}
 }

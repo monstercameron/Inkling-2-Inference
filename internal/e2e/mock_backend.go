@@ -57,6 +57,9 @@ type MockBackend struct {
 	chatPrompts   []string
 	deletedMems   []string
 	browserCalls  []string
+	syncedThreads map[string]domain.Thread
+	deletedIDs    map[string]bool
+	threadRev     int64
 
 	// WebSocket hooks for Wake Word and Realtime STT tests.
 	wakeMu             sync.Mutex
@@ -124,17 +127,26 @@ func NewMockBackend() *MockBackend {
 		sttConnectedCh:   make(chan struct{}, 4),
 		sttNextDelta:     []string{"List my", " to dos"},
 		sttNextCompleted: "List my to dos",
+		syncedThreads:    map[string]domain.Thread{},
+		deletedIDs:       map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", m.handleStatus)
 	mux.HandleFunc("/api/model/load", m.handleModelLoad)
 	mux.HandleFunc("/api/model/unload", m.handleModelUnload)
 	mux.HandleFunc("/api/settings", m.handleSettings)
+	mux.HandleFunc("/api/threads", m.handleThreads)
+	mux.HandleFunc("/api/threads/sync", m.handleThreadsSync)
+	mux.HandleFunc("/api/threads/", m.handleThreadItem)
 	mux.HandleFunc("/api/memory", m.handleMemoryList)
 	mux.HandleFunc("/api/memory/", m.handleMemorySub)
+	mux.HandleFunc("/api/journal/tools", m.handleStaticTools("journal_list", "journal_save", "journal_delete"))
+	mux.HandleFunc("/api/notepad/tools", m.handleStaticTools("notepad_list", "notepad_save", "notepad_delete"))
+	mux.HandleFunc("/api/stats/tools", m.handleStaticTools("stats_trends"))
+	mux.HandleFunc("/api/math/tools", m.handleStaticTools("math_calc", "math_equation", "math_python"))
 	mux.HandleFunc("/api/fs/tools", m.handleStaticTools("fs_list"))
 	mux.HandleFunc("/api/notify/tools", m.handleStaticTools("notify_send", "notify_schedule", "notify_list", "notify_update", "notify_cancel"))
-	mux.HandleFunc("/api/applets/tools", m.handleStaticTools("applet_open"))
+	mux.HandleFunc("/api/applets/tools", m.handleStaticTools("applet_presets_list", "applet_preset_source", "applet_action_register", "applet_action_run", "applet_action_list", "applet_action_delete"))
 	mux.HandleFunc("/api/applets/preset/", m.handleAppletPreset)
 	mux.HandleFunc("/api/voice/tools", m.handleStaticTools("voice_list", "voice_set"))
 	mux.HandleFunc("/api/search/tools", m.handleStaticTools("web_search"))
@@ -151,6 +163,7 @@ func NewMockBackend() *MockBackend {
 	mux.HandleFunc("/api/voice/unload", m.handleUnloadVoice)
 	mux.HandleFunc("/api/voice/config", m.handleVoiceConfig)
 	mux.HandleFunc("/api/voice/tts", m.handleVoiceTTS)
+	mux.HandleFunc("/api/voice/thinking-cue", m.handleVoiceThinkingCue)
 	mux.HandleFunc("/api/voice/wake", m.handleWakeWS)
 	mux.HandleFunc("/api/voice/stt/realtime", m.handleRealtimeSTTWS)
 	mux.HandleFunc("/v1/chat/completions", m.handleChatCompletions)
@@ -312,7 +325,11 @@ func (m *MockBackend) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st.FS.ToolCount = 1
 	st.Notify.ToolCount = 5
 	st.Applets.ToolCount = 1
-	st.Memory.ToolCount = 2
+	st.Memory.ToolCount = 3
+	st.Journal.ToolCount = 3
+	st.Notepad.ToolCount = 3
+	st.Stats.ToolCount = 1
+	st.Math.ToolCount = 3
 	st.MCP.ToolCount = 1
 	st.MCP.Servers = []domain.McpServerState{
 		{Name: "demo-mcp", Transport: "http", Enabled: true, Connected: true, ToolCount: 1},
@@ -604,6 +621,24 @@ func (m *MockBackend) handleUnloadVoice(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (m *MockBackend) handleVoiceThinkingCue(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Prompt string   `json:"prompt"`
+		Recent []string `json:"recent"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	line := domain.PickFallbackThinkingCue(body.Prompt, body.Recent, time.Now().UnixNano())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"text":             line,
+		"jev_type":         "casual_direct",
+		"tone":             "warm",
+		"variation_index":  0,
+		"variations_count": 5,
+		"source":           "mock",
+	})
+}
+
 func (m *MockBackend) handleVoiceConfig(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Engine string `json:"engine"`
@@ -863,6 +898,46 @@ func (m *MockBackend) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	}
 
 	switch {
+	case strings.Contains(lower, "build-applet") && !hasToolReply:
+		// Two identical failing preset lookups (the mock has no /api/applets/call).
+		emitChunk(map[string]any{"tool_calls": []map[string]any{
+			{"index": 0, "id": "call_a1", "type": "function", "function": map[string]any{"name": "applet_preset_source", "arguments": `{}`}},
+			{"index": 1, "id": "call_a2", "type": "function", "function": map[string]any{"name": "applet_preset_source", "arguments": `{}`}},
+		}}, nil, nil)
+		emitChunk(map[string]any{}, "tool_calls", nil)
+
+	case strings.Contains(lower, "calc-applet"):
+		// A full HTML app with its own dark page background and 100vh
+		// centering, taller than the old fixed frame: it must blend in and
+		// size to its content without growing with its own viewport.
+		var keys strings.Builder
+		for _, k := range []string{"C", "⌫", "%", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "±", "0", ".", "="} {
+			fmt.Fprintf(&keys, `<button>%s</button>`, k)
+		}
+		app := `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:linear-gradient(#1c1f26,#16181d);font-family:system-ui}
+.calc{width:420px;padding:28px;border-radius:24px;background:#252a36;display:grid;gap:14px}
+.screen{height:120px;border-radius:16px;background:#14161c}
+.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+button{height:86px;border:0;border-radius:14px;background:#363c4d;color:#fff;font-size:24px}
+</style></head><body><div class="calc"><div class="screen"></div><div class="keys">` + keys.String() + `</div></div></body></html>`
+		emitChunk(map[string]any{"content": "Here's a calculator:\n\n```applet\n" + app + "\n```\n\nTap away."}, nil, nil)
+		emitChunk(map[string]any{}, "stop", map[string]any{"time_to_first_token_seconds": 0.1, "tokens_per_second": 50.0})
+
+	case strings.Contains(lower, "build-applet") && hasToolReply:
+		emitChunk(map[string]any{"content": "The preset lookup isn't cooperating, so I'll build a clean one instead:\n\n```applet\n"}, nil, nil)
+		for i := 1; i <= 24; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			emitChunk(map[string]any{"content": fmt.Sprintf("<div class=\"row\" data-i=\"%d\">Item %d — a line of the applet's source</div>\n", i, i)}, nil, nil)
+			time.Sleep(110 * time.Millisecond)
+		}
+		emitChunk(map[string]any{"content": "```\n\nDone."}, nil, nil)
+		emitChunk(map[string]any{}, "stop", map[string]any{"time_to_first_token_seconds": 0.2, "tokens_per_second": 30.0})
+
 	case strings.Contains(lower, "slow-stream"):
 		for i := 1; i <= 25; i++ {
 			select {
@@ -953,5 +1028,94 @@ func (m *MockBackend) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
+	}
+}
+
+func (m *MockBackend) threadSnapshotLocked() ([]domain.Thread, []string) {
+	threads := make([]domain.Thread, 0, len(m.syncedThreads))
+	for _, t := range m.syncedThreads {
+		threads = append(threads, t)
+	}
+	deleted := make([]string, 0, len(m.deletedIDs))
+	for id := range m.deletedIDs {
+		deleted = append(deleted, id)
+	}
+	return threads, deleted
+}
+
+func (m *MockBackend) handleThreads(w http.ResponseWriter, r *http.Request) {
+	var sinceRev int64
+	_, _ = fmt.Sscanf(r.URL.Query().Get("since_rev"), "%d", &sinceRev)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sinceRev > 0 && sinceRev == m.threadRev {
+		writeJSON(w, http.StatusOK, domain.ThreadSyncResponse{Rev: m.threadRev, Changed: false})
+		return
+	}
+	threads, deleted := m.threadSnapshotLocked()
+	writeJSON(w, http.StatusOK, domain.ThreadSyncResponse{
+		Rev:        m.threadRev,
+		Changed:    true,
+		Threads:    threads,
+		DeletedIDs: deleted,
+	})
+}
+
+func (m *MockBackend) handleThreadsSync(w http.ResponseWriter, r *http.Request) {
+	var req domain.ThreadSyncRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range req.DeletedIDs {
+		delete(m.syncedThreads, id)
+		m.deletedIDs[id] = true
+		m.threadRev++
+	}
+	for _, t := range req.Threads {
+		if t.ID == "" || len(t.Messages) == 0 {
+			continue
+		}
+		if m.deletedIDs[t.ID] {
+			continue
+		}
+		if cur, ok := m.syncedThreads[t.ID]; !ok || t.UpdatedAt >= cur.UpdatedAt {
+			m.syncedThreads[t.ID] = t
+			m.threadRev++
+		}
+	}
+	threads, deleted := m.threadSnapshotLocked()
+	writeJSON(w, http.StatusOK, domain.ThreadSyncResponse{
+		Rev:        m.threadRev,
+		Changed:    true,
+		Threads:    threads,
+		DeletedIDs: deleted,
+	})
+}
+
+func (m *MockBackend) handleThreadItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/threads/")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch r.Method {
+	case http.MethodPut:
+		var t domain.Thread
+		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		t.ID = id
+		if len(t.Messages) > 0 {
+			delete(m.deletedIDs, id)
+			m.syncedThreads[id] = t
+			m.threadRev++
+		}
+		writeJSON(w, http.StatusOK, domain.ThreadUpsertResponse{OK: true, Rev: m.threadRev, Changed: true, Thread: &t})
+	case http.MethodDelete:
+		delete(m.syncedThreads, id)
+		m.deletedIDs[id] = true
+		m.threadRev++
+		writeJSON(w, http.StatusOK, domain.ThreadDeleteResponse{OK: true, Rev: m.threadRev, Changed: true, DeletedID: id})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }

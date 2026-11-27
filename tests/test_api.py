@@ -254,20 +254,50 @@ class ChatAPITest(unittest.TestCase):
             ["notify_send", "notify_schedule", "notify_list", "notify_update", "notify_cancel"],
         )
         self.assertTrue(st["applets"]["available"])
-        self.assertEqual(st["applets"]["tool_count"], 4)
-        self.assertGreaterEqual(st["applets"]["preset_count"], 10)
+        self.assertEqual(st["applets"]["tool_count"], 6)
+        self.assertGreaterEqual(st["applets"]["preset_count"], 20)
         atools = [t["function"]["name"] for t in self.client.get("/api/applets/tools").json()["tools"]]
-        self.assertEqual(atools, ["applet_list", "applet_inspect", "applet_act", "applet_preset_source"])
+        self.assertEqual(
+            atools,
+            [
+                "applet_presets_list",
+                "applet_preset_source",
+                "applet_action_register",
+                "applet_action_run",
+                "applet_action_list",
+                "applet_action_delete",
+            ],
+        )
         presets = self.client.get("/api/applets/presets").json()["presets"]
-        self.assertGreaterEqual(len(presets), 10)
+        self.assertGreaterEqual(len(presets), 20)
         timer_preset = self.client.get("/api/applets/presets/timer").json()
         self.assertEqual(timer_preset["id"], "timer")
         self.assertIn("__INKLING_CONFIG__", timer_preset["html"])
+        calc_preset = self.client.get("/api/applets/preset/calculator").json()
+        self.assertEqual(calc_preset["id"], "calculator")
+        self.assertIn("__INKLING_CONFIG__", calc_preset["html"])
         self.assertEqual(self.client.get("/api/applets/presets/nonexistent").status_code, 404)
         self.assertTrue(st["memory"]["available"])
         self.assertEqual(st["memory"]["tool_count"], 3)
         mtools = [t["function"]["name"] for t in self.client.get("/api/memory/tools").json()["tools"]]
         self.assertEqual(mtools, ["memory_list", "memory_save", "memory_delete"])
+        self.assertTrue(st["journal"]["available"])
+        self.assertEqual(st["journal"]["tool_count"], 3)
+        jtools = [t["function"]["name"] for t in self.client.get("/api/journal/tools").json()["tools"]]
+        self.assertEqual(jtools, ["journal_list", "journal_save", "journal_delete"])
+        self.assertTrue(st["notepad"]["available"])
+        self.assertEqual(st["notepad"]["tool_count"], 3)
+        np_tools = [t["function"]["name"] for t in self.client.get("/api/notepad/tools").json()["tools"]]
+        self.assertEqual(np_tools, ["notepad_list", "notepad_save", "notepad_delete"])
+        self.assertTrue(st["stats"]["available"])
+        self.assertEqual(st["stats"]["tool_count"], 1)
+        st_tools = [t["function"]["name"] for t in self.client.get("/api/stats/tools").json()["tools"]]
+        self.assertEqual(st_tools, ["stats_trends"])
+        self.assertTrue(st["math"]["available"])
+        self.assertEqual(st["math"]["tool_count"], 3)
+        self.assertEqual(st["math"]["equation_count"], 25)
+        math_tools = [t["function"]["name"] for t in self.client.get("/api/math/tools").json()["tools"]]
+        self.assertEqual(math_tools, ["math_calc", "math_equation", "math_python"])
 
     def test_single_and_multi_image_inputs_with_text(self):
         import base64

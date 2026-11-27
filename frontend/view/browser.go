@@ -37,6 +37,18 @@ func BrowserPanel(p BrowserProps) ui.Node {
 	for i, t := range browserTabs {
 		rows = append(rows, browserTabRow{Tab: t, Index: i, Selected: p.ActiveTab == t.ID, OnSelect: p.OnSelectTab})
 	}
+	var body ui.Node
+	switch {
+	case p.ActiveTab == "page" && p.State.Open:
+		body = Div(ClassStr("viewport"), Img(ClassStr("viewport-shot"), Src(fmt.Sprintf("/api/browser/screenshot?v=%d", p.ScreenshotRev)),
+			altText(tr.T("browser.shotAlt", Args{"title": p.State.Title}))))
+	case p.ActiveTab == "page":
+		body = Div(ClassStr("viewport is-empty"), Icon("globe"), P(tr.T("browser.empty")))
+	default:
+		body = Div(ClassStr("inspector"),
+			Pre(TabIndex(0), AriaLabel(tr.T("browser."+p.ActiveTab)), p.InspectorText),
+			If(p.ActiveTab == "console", ui.CreateElement(consoleForm, p)))
+	}
 	return Aside(
 		ID(BrowserPanelID),
 		ClassStr("browser-panel"),
@@ -68,7 +80,7 @@ func BrowserPanel(p BrowserProps) ui.Node {
 					OnClick(func() { r.OnSelect(r.Tab.ID) }),
 					OnKeyDown(func(e ui.Event) {
 						n := len(browserTabs)
-						switch keyInfo(e).Key {
+						switch e.GetKey() {
 						case "ArrowRight":
 							e.PreventDefault()
 							r.OnSelect(browserTabs[(r.Index+1)%n].ID)
@@ -82,16 +94,7 @@ func BrowserPanel(p BrowserProps) ui.Node {
 			}),
 		),
 		Div(ID("browser-tabpanel"), ClassStr("panel-body"), Role("tabpanel"), AriaLabelledBy("browser-tab-"+p.ActiveTab),
-			Cond(
-				Match(p.ActiveTab == "page" && p.State.Open, Div(ClassStr("viewport"),
-					Img(ClassStr("viewport-shot"), Src(fmt.Sprintf("/api/browser/screenshot?v=%d", p.ScreenshotRev)),
-						altText(tr.T("browser.shotAlt", Args{"title": p.State.Title}))))),
-				Match(p.ActiveTab == "page", Div(ClassStr("viewport is-empty"), Icon("globe"), P(tr.T("browser.empty")))),
-				Otherwise(Div(ClassStr("inspector"),
-					Pre(TabIndex(0), AriaLabel(tr.T("browser."+p.ActiveTab)), p.InspectorText),
-					If(p.ActiveTab == "console", ui.CreateElement(consoleForm, p)),
-				)),
-			),
+			body,
 		),
 		P(ClassStr("hint"), Icon("shield"), Span(tr.T("browser.untrusted"))),
 	)

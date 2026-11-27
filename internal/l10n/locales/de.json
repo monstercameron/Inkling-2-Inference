@@ -98,7 +98,12 @@
     "stopListening": "Vorlesen beenden",
     "ttft": "Erstes Token {seconds} s",
     "tps": "{rate} Token/s",
-    "tts": "Sprache {seconds} s ({engine})"
+    "tts": "Sprache {seconds} s ({engine})",
+    "toolRepeat": {
+      "plural": "count",
+      "one": "einmal ausgeführt",
+      "other": "{count}-mal ausgeführt"
+    }
   },
   "starters": {
     "heading": "Ideen für den Einstieg",
@@ -246,7 +251,15 @@
     "code": "Code",
     "reload": "Neu laden",
     "presetLoading": "App „{name}“ wird geladen…",
-    "presetError": "Die App „{name}“ konnte nicht geladen werden: {error}"
+    "presetError": "Die App „{name}“ konnte nicht geladen werden: {error}",
+    "building": "Deine App wird gebaut…",
+    "buildingChart": "Dein Diagramm wird gezeichnet…",
+    "buildingSub": "Inkling schreibt den Code",
+    "buildLines": {
+      "plural": "count",
+      "one": "{count} Zeile",
+      "other": "{count} Zeilen"
+    }
   },
   "settings": {
     "title": "Einstellungen",
@@ -412,5 +425,55 @@
     "wakeTimeout": "Die Aktivierungswort-Engine hat nicht rechtzeitig geantwortet.",
     "asrTimeout": "Die lokale Spracherkennung war nicht rechtzeitig bereit.",
     "loadFailed": "Inkling konnte nicht geweckt werden."
+  },
+  "mobile": {
+    "conn.online": "Verbunden",
+    "conn.checking": "Verbinde…",
+    "conn.offline": "Du bist offline",
+    "conn.offlineBody": "Inkling verbindet sich neu, sobald dein Telefon wieder online ist.",
+    "conn.unreachable": "Laptop nicht erreichbar",
+    "conn.retryIn": "Neuer Versuch in {seconds} s.",
+    "conn.retryNow": "Jetzt erneut versuchen",
+    "conn.laptopOffline": "Inkling läuft nicht auf deinem Laptop",
+    "conn.laptopOfflineBody": "Starte es von hier aus. Das dauert ein paar Sekunden.",
+    "conn.wake": "Inkling starten",
+    "conn.waking": "Wird gestartet…",
+    "conn.signedOut": "Abgemeldet",
+    "pair.title": "Mit deinem Laptop verbinden",
+    "pair.body": "Gib den 8-stelligen Code aus Inkling Remote auf deinem Laptop ein. Deine Chats bleiben auf diesem Telefon.",
+    "pair.codeLabel": "Anmeldecode",
+    "pair.connect": "Verbinden",
+    "pair.connecting": "Verbinde…",
+    "pair.wrong": "Der Code stimmt nicht. Prüfe den Code auf deinem Laptop.",
+    "pair.rateLimited": "Zu viele Versuche. Versuche es in einer Minute erneut.",
+    "pair.unreachable": "Laptop nicht erreichbar. Prüfe, ob Inkling Remote läuft und du im richtigen Netzwerk bist.",
+    "pair.hint": "Öffne auf dem Laptop die Einrichtungsseite von Inkling Remote und wähle „Anmeldecode für das Telefon anzeigen“.",
+    "nav.label": "Hauptnavigation",
+    "nav.chats": "Chats",
+    "nav.settings": "Einstellungen",
+    "chats.title": "Chats",
+    "chats.new": "Neuer Chat",
+    "chats.empty": "Noch keine Unterhaltungen",
+    "chats.emptyBody": "Starte unten eine. Unterhaltungen werden auf diesem Telefon gespeichert.",
+    "chats.noMessages": "Noch keine Nachrichten",
+    "chats.options": "Optionen für {title}",
+    "chats.delete": "Löschen",
+    "chat.back": "Zurück zu den Chats",
+    "chat.offlineQueued": "Keine Verbindung. Deine Nachricht bleibt im Eingabefeld; sende sie, sobald du wieder online bist.",
+    "settings.laptop": "Laptop",
+    "settings.connection": "Verbindung",
+    "settings.model": "Modell",
+    "settings.address": "Adresse",
+    "settings.autoSpeak": "Antworten vorlesen",
+    "settings.autoSpeakDesc": "Inkling spricht jede Antwort, sobald sie eintrifft.",
+    "settings.wake": "Aktivierungswort",
+    "settings.wakeDesc": "Auf „{word}“ hören, solange die App geöffnet ist.",
+    "settings.voiceUnavailable": "Sprache ist auf dem Laptop gerade nicht verfügbar.",
+    "settings.phone": "Dieses Telefon",
+    "settings.privacy": "Unterhaltungen werden nur auf diesem Telefon gespeichert. Nachrichten gelangen über Inkling Remote zu deinem Laptop.",
+    "settings.signOut": "Abmelden",
+    "settings.version": "Inkling Remote {version}",
+    "toast.signedOut": "Von deinem Laptop abgemeldet",
+    "toast.chatDeleted": "Unterhaltung gelöscht"
   }
 }

@@ -8,7 +8,13 @@ from fastapi.testclient import TestClient
 from inkling_server import app as app_module
 from inkling_server.settings import VoiceSettings
 from inkling_server.tts_worker import split_speech_chunks
-from inkling_server.voice import VoiceManager, normalize_audio_to_wav, prepare_text_for_speech
+from inkling_server.voice import (
+    VoiceManager,
+    int_to_spoken_words,
+    normalize_audio_to_wav,
+    prepare_text_for_speech,
+    spell_out_numbers_for_speech,
+)
 from inkling_server.wake import (
     FRAME_BYTES,
     SileroVadStream,
@@ -47,6 +53,35 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertNotIn("hidden code", cleaned)
         self.assertNotIn("```", cleaned)
         self.assertNotIn("https://example.com", cleaned)
+
+    def test_spell_out_numbers_for_speech_currencies_and_units(self):
+        self.assertEqual(
+            spell_out_numbers_for_speech("That costs $214,205 today."),
+            "That costs two hundred and fourteen thousand two hundred and five dollars today.",
+        )
+        self.assertEqual(
+            spell_out_numbers_for_speech("About $214,000 total."),
+            "About two hundred and fourteen thousand dollars total.",
+        )
+        self.assertEqual(spell_out_numbers_for_speech("$1 and $19.99 and $0.75"), "one dollar and nineteen dollars and ninety-nine cents and seventy-five cents")
+        self.assertEqual(spell_out_numbers_for_speech("$2.5M revenue"), "two point five million dollars revenue")
+        self.assertEqual(spell_out_numbers_for_speech("Up 25% or -3.5%."), "Up twenty-five percent or minus three point five percent.")
+        self.assertEqual(spell_out_numbers_for_speech("Pi is 3.14 and count is 1,000,000."), "Pi is three point one four and count is one million.")
+        self.assertEqual(spell_out_numbers_for_speech("1st, 2nd, 3rd, and 21st place."), "first, second, third, and twenty-first place.")
+        self.assertEqual(spell_out_numbers_for_speech("Meet at 3:30 PM or 9:00."), "Meet at three thirty PM or nine o'clock.")
+        self.assertEqual(spell_out_numbers_for_speech("Pick 3-5 items."), "Pick three to five items.")
+        self.assertEqual(int_to_spoken_words(1005), "one thousand and five")
+        # Technical identifiers and dotted versions/IPs must not be mangled
+        self.assertEqual(
+            spell_out_numbers_for_speech("Using Qwen3 v2 mp3 on 127.0.0.1 and UTF-8"),
+            "Using Qwen3 v2 mp3 on 127.0.0.1 and UTF-8",
+        )
+        # End-to-end through prepare_text_for_speech
+        spoken = prepare_text_for_speech("Total is **$214,205** (up 12.5%).")
+        self.assertEqual(
+            spoken,
+            "Total is two hundred and fourteen thousand two hundred and five dollars (up twelve point five percent).",
+        )
 
     def test_split_speech_chunks_respects_sentence_boundaries(self):
         text = "First sentence here. Second sentence here! Third sentence is also quite nice."

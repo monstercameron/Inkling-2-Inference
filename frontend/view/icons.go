@@ -1,7 +1,7 @@
 package view
 
 import (
-	. "github.com/monstercameron/GoWebComponents/v8/html/shorthand"
+	"github.com/monstercameron/GoWebComponents/v8/html"
 	"github.com/monstercameron/GoWebComponents/v8/ui"
 )
 
@@ -11,13 +11,14 @@ import (
 // always carries its own accessible name.
 
 type shape struct {
-	d      string  // path data
-	cx, cy float64 // circle centre (when r > 0)
-	r      float64
+	tag   string
+	attrs map[string]any
 }
 
-func p(d string) shape                  { return shape{d: d} }
-func c(cx, cy, r float64) shape         { return shape{cx: cx, cy: cy, r: r} }
+func p(d string) shape { return shape{"path", map[string]any{"d": d}} }
+func c(cx, cy, r float64) shape {
+	return shape{"circle", map[string]any{"cx": fmtF(cx), "cy": fmtF(cy), "r": fmtF(r)}}
+}
 func rect(x, y, w, h, rx float64) shape { return p(rectPath(x, y, w, h, rx)) }
 
 var icons = map[string][]shape{
@@ -82,37 +83,31 @@ var icons = map[string][]shape{
 	"shield":   {p("M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z")},
 }
 
+// Share the read-only geometry and attributes. Each use still owns its
+// virtual nodes, which GWC may key or reconcile independently.
+var fallbackGlyph = []shape{c(12, 12, 2)}
+var iconAttrs = map[string]any{
+	"xmlns": "http://www.w3.org/2000/svg", "viewBox": "0 0 24 24", "fill": "none",
+	"stroke": "currentColor", "stroke-width": "2", "stroke-linecap": "round",
+	"stroke-linejoin": "round", "aria-hidden": "true", "focusable": "false",
+}
+
 // Icon renders a decorative inline SVG glyph. Unknown names render a neutral dot
 // so a typo never breaks layout.
 func Icon(name string, extraClass ...string) ui.Node {
 	shapes, ok := icons[name]
 	if !ok {
-		shapes = []shape{c(12, 12, 2)}
+		shapes = fallbackGlyph
 	}
 	cls := "icon"
 	for _, x := range extraClass {
 		cls += " " + x
 	}
-	children := make([]any, 0, len(shapes)+8)
-	children = append(children,
-		ClassStr(cls),
-		Attr("viewBox", "0 0 24 24"),
-		Attr("fill", "none"),
-		Attr("stroke", "currentColor"),
-		Attr("stroke-width", "2"),
-		Attr("stroke-linecap", "round"),
-		Attr("stroke-linejoin", "round"),
-		Attr("aria-hidden", "true"),
-		Attr("focusable", "false"),
-	)
-	for _, s := range shapes {
-		if s.r > 0 {
-			children = append(children, Circle(Attr("cx", fmtF(s.cx)), Attr("cy", fmtF(s.cy)), Attr("r", fmtF(s.r))))
-		} else {
-			children = append(children, Path(Attr("d", s.d)))
-		}
+	children := make([]ui.Node, len(shapes))
+	for i, s := range shapes {
+		children[i] = html.Tag(s.tag, html.Props{Raw: s.attrs})
 	}
-	return Svg(children...)
+	return html.Svg(html.Props{Class: cls, Raw: iconAttrs}, children...)
 }
 
 // HasIcon reports whether a glyph exists (used by tests).

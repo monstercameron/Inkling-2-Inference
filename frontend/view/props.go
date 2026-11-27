@@ -120,6 +120,14 @@ type ChatProps struct {
 	OnFork       func(id string)
 	OnSpeak      func(id string)
 	LoadPreset   func(name string, done func(html string, err error))
+	// ThreadID keys the transcript: a thread switch remounts it, so its
+	// window, measurements and scroll restoration start fresh.
+	ThreadID string
+	// Anchor is where the reader last was in this thread (restored on open
+	// unless it says they were following the end).
+	Anchor domain.ScrollAnchor
+	// OnAnchor reports the reader's position as they scroll.
+	OnAnchor func(domain.ScrollAnchor)
 }
 
 // ComposerProps drive the prompt editor and its toolbars.

@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import uvicorn
+from .diagnostics import record, RequestDiagnostics
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -145,10 +146,9 @@ def build_app(model_path: Path) -> FastAPI:
         state["loaded"] = True
         state["attn"] = used_attn
         state["load_seconds"] = round(time.perf_counter() - t0, 2)
-        print(
-            f"Qwen3-TTS ready ({used_attn}) in {state['load_seconds']}s from {model_path}",
-            flush=True,
-        )
+        record("INFO", "tts", "model.loaded", "Qwen3-TTS is ready.", duration_ms=state["load_seconds"] * 1000)
+
+    app.add_middleware(RequestDiagnostics, component="tts")
 
     @app.on_event("startup")
     def _startup():
@@ -156,7 +156,7 @@ def build_app(model_path: Path) -> FastAPI:
             load_model()
         except Exception as exc:
             state["error"] = str(exc)
-            print(f"Qwen3-TTS failed to load: {exc}", file=sys.stderr, flush=True)
+            record("ERROR", "tts", "model.load_failed", "Qwen3-TTS could not load its model.", error=exc)
             raise
 
     @app.get("/health")

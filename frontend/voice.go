@@ -134,18 +134,12 @@ type VoiceController struct {
 	getAutoSend   func() bool
 	getFillers    func() bool
 
-	activeSpeech *SpeechRun
-	speechDucked bool
-	rampStop     chan struct{}
-	dictation    *DictationRun
-	wake         *WakeRun
-}
-
-var thinkingOpeners = []string{
-	"Let me think about that for a second.",
-	"Sure thing, let me look into that.",
-	"Good question, give me just a moment.",
-	"Let me work through that real quick.",
+	activeSpeech  *SpeechRun
+	speechDucked  bool
+	rampStop      chan struct{}
+	dictation     *DictationRun
+	wake          *WakeRun
+	recentFillers []string
 }
 
 func NewVoiceController() *VoiceController {
@@ -378,13 +372,39 @@ func (sp *SpeechRun) RefreshProfile(p domain.VoiceProfile) {
 	sp.mu.Unlock()
 }
 
-func (sp *SpeechRun) StartThinkingMask(vc *VoiceController) {
+func (vc *VoiceController) snapshotRecentFillers() []string {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	if len(vc.recentFillers) == 0 {
+		return nil
+	}
+	out := make([]string, len(vc.recentFillers))
+	copy(out, vc.recentFillers)
+	return out
+}
+
+func (vc *VoiceController) rememberFiller(line string) {
+	clean := strings.TrimSpace(line)
+	if clean == "" {
+		return
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	vc.recentFillers = append(vc.recentFillers, clean)
+	if len(vc.recentFillers) > 10 {
+		vc.recentFillers = vc.recentFillers[len(vc.recentFillers)-10:]
+	}
+}
+
+func (sp *SpeechRun) StartThinkingMask(vc *VoiceController, prompt string, history []string, dialogMode bool) {
 	if vc.getFillers != nil && !vc.getFillers() {
 		return
 	}
 	go func() {
+		started := time.Now()
+		// Brief grace period: ultra-fast TTFT replies skip the JEV cue call entirely.
 		select {
-		case <-time.After(350 * time.Millisecond):
+		case <-time.After(140 * time.Millisecond):
 		case <-sp.stopCh:
 			return
 		}
@@ -394,7 +414,58 @@ func (sp *SpeechRun) StartThinkingMask(vc *VoiceController) {
 		if skip {
 			return
 		}
-		opener := thinkingOpeners[time.Now().UnixNano()%int64(len(thinkingOpeners))]
+
+		recent := vc.snapshotRecentFillers()
+		cueCh := make(chan string, 1)
+		go func() {
+			var res struct {
+				Text string `json:"text"`
+			}
+			body := map[string]any{
+				"prompt":      prompt,
+				"history":     history,
+				"dialog_mode": dialogMode,
+				"recent":      recent,
+			}
+			if err := httpJSON("POST", "/api/voice/thinking-cue", body, &res); err == nil {
+				if clean := strings.TrimSpace(res.Text); clean != "" {
+					cueCh <- clean
+					return
+				}
+			}
+			cueCh <- ""
+		}()
+
+		var opener string
+		// Wait up to ~500 ms for the async KnowLine JEV cue before falling back locally.
+		waitBudget := 500 * time.Millisecond
+		select {
+		case got := <-cueCh:
+			opener = got
+		case <-time.After(waitBudget):
+		case <-sp.stopCh:
+			return
+		}
+
+		// Ensure we still honor at least the 350 ms thinking threshold before speaking a filler.
+		if rem := 350*time.Millisecond - time.Since(started); rem > 0 {
+			select {
+			case <-time.After(rem):
+			case <-sp.stopCh:
+				return
+			}
+		}
+
+		sp.mu.Lock()
+		skip = sp.cancelled || sp.hasReal
+		sp.mu.Unlock()
+		if skip {
+			return
+		}
+		if opener == "" {
+			opener = domain.PickFallbackThinkingCue(prompt, recent, time.Now().UnixNano())
+		}
+		vc.rememberFiller(opener)
 		sp.enqueue(opener, true)
 	}()
 }

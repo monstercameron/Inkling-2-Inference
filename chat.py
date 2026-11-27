@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 
+from inkling_server.diagnostics import run_cli
+
 
 def main():
     parser = argparse.ArgumentParser(description="Chat with the local Inkling 2 Mini server")
@@ -72,4 +74,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli("chat_cli", main)

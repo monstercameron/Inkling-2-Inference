@@ -22,10 +22,10 @@ func threadRows(threads []ThreadVM, p SidebarProps, now time.Time) []ui.Node {
 		rows = append(rows, threadRowProps{T: t, P: p, First: i == 0, Last: i == len(threads)-1, Now: now})
 	}
 	return MapKeyedComponent(rows, func(r threadRowProps) any { return r.T.ID }, func(r threadRowProps) ui.Node {
-		return IfElse(r.P.RenamingID == r.T.ID,
-			ui.CreateElement(renameRow, r),
-			ui.CreateElement(threadItem, r),
-		)
+		if r.P.RenamingID == r.T.ID {
+			return ui.CreateElement(renameRow, r)
+		}
+		return ui.CreateElement(threadItem, r)
 	})
 }
 
@@ -73,7 +73,7 @@ func Sidebar(p SidebarProps) ui.Node {
 				Value(p.Filter), Attr("autocomplete", "off"),
 				OnInput(func(e ui.Event) { p.OnFilter(e.GetValue()) }),
 				OnKeyDown(func(e ui.Event) {
-					if keyInfo(e).Key == "Escape" && p.Filter != "" {
+					if e.GetKey() == "Escape" && p.Filter != "" {
 						e.PreventDefault()
 						p.OnFilter("")
 					}
@@ -121,7 +121,7 @@ func renameRow(rp threadRowProps) ui.Node {
 			Attr("maxlength", "120"),
 			OnInput(func(e ui.Event) { p.OnRenameInput(e.GetValue()) }),
 			OnKeyDown(func(e ui.Event) {
-				switch keyInfo(e).Key {
+				switch e.GetKey() {
 				case "Enter":
 					e.PreventDefault()
 					p.OnRenameCommit()

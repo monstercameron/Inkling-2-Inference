@@ -3,6 +3,7 @@
 import json
 from typing import Any
 
+from .diagnostics import record
 from .decision import DecisionRequest
 from .settings import Settings
 
@@ -125,7 +126,19 @@ def _err(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-async def handle_mcp_request(payload: Any, service, voice_manager=None, search_manager=None, decision_service=None) -> dict[str, Any] | None:
+async def handle_mcp_request(payload, service, voice_manager=None, search_manager=None, decision_service=None):
+    reply = await _dispatch(payload, service, voice_manager, search_manager, decision_service)
+    if isinstance(payload, dict) and payload.get("method") == "tools/call" and reply:
+        params = payload.get("params")
+        name = params.get("name") if isinstance(params, dict) else None
+        known = next((tool["name"] for tool in MCP_SERVER_TOOLS if tool["name"] == name), "unknown")
+        failed = "error" in reply or reply.get("result", {}).get("isError", False)
+        record("ERROR" if failed else "INFO", "mcp", "tool.failed" if failed else "tool.completed",
+               f"MCP tool {known} " + ("failed. Check availability, arguments and backend state." if failed else "completed."))
+    return reply
+
+
+async def _dispatch(payload: Any, service, voice_manager=None, search_manager=None, decision_service=None) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP request; returns None for notifications."""
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _err(None, -32600, "Invalid JSON-RPC 2.0 request.")

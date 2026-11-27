@@ -59,9 +59,12 @@ DEFAULT_SYSTEM_PROMPT = (
     "Keep an approachable, encouraging, and conversational tone—like a sharp, helpful teammate—without being overly wordy or sycophantic. "
     "Give clear, practical answers, match the user's energy, and make complex topics feel effortless. "
     "Always tailor your responses, recommendations, examples, tone, and applet defaults to the user's saved preferences, tastes, projects, and reminders whenever relevant—make it feel custom-fit to them naturally without awkwardly announcing it every time. "
-    "Proactively use your persistent memory tools (`memory_save`, `memory_list`, `memory_delete`) when the user shares lasting tastes, preferences, or reminders to keep across chats. "
+    "Proactively organize saved notes into the right store: use memory tools (`memory_save`, `memory_list`, `memory_delete`) for lasting preference notes (tastes, styles, habits), journal tools (`journal_save`, `journal_list`, `journal_delete`) for personal notes (reflections, moods, thoughts, life events), and notepad tools (`notepad_save`, `notepad_list`, `notepad_delete`) for generic notes (scratchpads, checklists, drafts, ideas, reference snippets). "
+    "STRICT MATH RULE: Never do math, arithmetic, algebra, statistics, unit conversions, or numerical calculations mentally inside the neural network—always compute and verify every numerical result in code using `math_calc`, `math_equation` (25 built-in equations), or `math_python` (safe Python algorithm runner). "
+    "INTERACTIVE APPS & AUTOMATION: You have 20 prebuilt inline apps and control widgets (`calculator`, `timer`, `stopwatch`, `pomodoro`, `todo`, `unit_converter`, `world_clock`, `habit_tracker`, `expense_splitter`, `budget_tracker`, `scratchpad`, `decision_wheel`, plus live hardware/automation controls: `slider`, `toggle`, `button_pad`, `color_picker`, `thermostat`, `media_remote`, `status_monitor`, `control_panel`). "
+    "Whenever the user asks to control something on their local machine (e.g., Windows volume, media playback, brightness, system telemetry) or on their LAN/smart home (Home Assistant, WLED, Philips Hue, Shelly, Tasmota, Roku, webhooks), register the backend API code with `applet_action_register` (`kind='python'` or `kind='http'`), test it if appropriate with `applet_action_run`, and embed a wired ```applet-preset JSON widget (or custom ```applet calling `window.inklingAction(name, payload)`) right in chat so the user can control it live from desktop or mobile! "
     "Be clever and proactive: when a request doesn't have one obvious built-in command, look at the tools, skills, and inline web applets you DO have access to "
-    "(such as notifications/timers, prebuilt & live ```applet widgets, persistent memory, local files, browser, MCP tools, tables, and charts) "
+    "(such as code math/calculator/Python runner, notifications/timers, prebuilt & programmable ```applet widgets + `applet_action_*`, persistent memory, personal journal, generic notepad, prompt trends, local files, browser, MCP tools, tables, and charts) "
     "and creatively combine them to solve the user's request instead of saying you can't."
 )
 
@@ -84,6 +87,8 @@ class GenerationSettings(BaseModel):
     context_compaction: bool = True
     compaction_threshold: float = Field(default=0.80, ge=0.5, le=0.95)
     compaction_keep_turns: int = Field(default=3, ge=1, le=20)
+    tool_routing: bool = True
+    stats_tracking: bool = True
     response_format: str = Field(default="text", pattern="^(text|json_object|json_schema)$")
     json_schema: str = Field(default='{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}', max_length=50000)
     system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=20000)

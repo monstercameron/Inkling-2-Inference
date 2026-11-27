@@ -34,13 +34,14 @@ func rectPath(x, y, w, h, r float64) string {
 // (shown as a tooltip too). It allocates one handler hook in the caller, so
 // callers render it unconditionally (or inside a dedicated component).
 func IconButton(icon, label string, onClick func(), extra ...any) ui.Node {
-	args := []any{
+	args := make([]any, 0, len(extra)+6)
+	args = append(args,
 		ClassStr("icon-btn"),
 		Type("button"),
 		AriaLabel(label),
 		Title(label),
 		OnClick(onClick),
-	}
+	)
 	args = append(args, extra...)
 	args = append(args, Icon(icon))
 	return Button(args...)
@@ -117,8 +118,9 @@ func useFlash(d time.Duration) (bool, func()) {
 
 // onceCache is a small goroutine-safe string cache (async loaders write to it).
 type onceCache struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu      sync.Mutex
+	m       map[string]string
+	pending map[string][]func(string, error)
 }
 
 func (c *onceCache) get(k string) string {
@@ -127,13 +129,39 @@ func (c *onceCache) get(k string) string {
 	return c.m[k]
 }
 
-func (c *onceCache) set(k, v string) {
+// load shares an outstanding request among cards with the same preset.
+// Notify outside the lock: a completion may trigger another render or retry.
+func (c *onceCache) load(key string, fetch func(string, func(string, error)), done func(string, error)) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[string]string{}
+	if html := c.m[key]; html != "" {
+		c.mu.Unlock()
+		done(html, nil)
+		return
 	}
-	c.m[k] = v
+	if c.pending == nil {
+		c.pending = make(map[string][]func(string, error))
+	}
+	waiters, loading := c.pending[key]
+	c.pending[key] = append(waiters, done)
+	c.mu.Unlock()
+	if loading {
+		return
+	}
+	fetch(key, func(html string, err error) {
+		c.mu.Lock()
+		if err == nil && html != "" {
+			if c.m == nil {
+				c.m = make(map[string]string)
+			}
+			c.m[key] = html
+		}
+		waiters := c.pending[key]
+		delete(c.pending, key)
+		c.mu.Unlock()
+		for _, notify := range waiters {
+			notify(html, err)
+		}
+	})
 }
 
 // pick is a value ternary for attribute/text choices (GWC's IfElse is for nodes).

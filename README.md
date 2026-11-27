@@ -173,6 +173,46 @@ Inkling Studio ships with [`opencode.json`](opencode.json) preconfigured for `in
 
 ---
 
+## Diagnostics and service recovery
+
+Studio stores operational events in `logs/diagnostics.db`, separately from prompt statistics and chat history. HTTP responses include `X-Request-ID` so agents can follow a request across the frontend, host, and backend. Disconnected browsers report local failures in their console.
+
+| Level | Recorded operations |
+| --- | --- |
+| DEBUG | Successful reads, status polling and low-level voice activity |
+| INFO | Service lifecycle, model loading and completed operations |
+| WARNING | Rejected requests, unavailable optional features and automatic retry |
+| ERROR | Failed workers, inference, tools, storage or recovery |
+
+Set `INKLING_LOG_LEVEL` to the lowest severity to persist before starting Studio. The default is `DEBUG`. Recovery outcomes always go into the recovery ledger.
+
+OpenCode's project configuration registers three local maintenance tools over MCP stdio. Other local agents can start the same server with `python -m inkling_server.maintenance stdio` from the repository.
+
+- `inkling_log_query` filters events by time range, severity, component, event, route, status, process, error type, request ID or recovery ID. Sort by timestamp, duration, status, component, severity or ID. Results include source files, functions, line numbers, exception frames and diagnostic hints when available.
+- `inkling_recover` accepts `restart` to clear the worker's runtime state or `restart_and_load` to retry the configured model in a fresh worker. Both interrupt active generation. A returned ID identifies the queued request. Pass that ID when retrying the same action.
+- `inkling_recovery_status` reports the outcome, old and new worker PIDs, timestamps, and the health-check result. If a ready worker crashes, its supervisor attempts one automatic restart per minute. A second crash inside that window leaves the supervisor available for agent-directed recovery.
+
+From PowerShell, inspect recent errors or request a restart and wait for verification.
+
+```powershell
+python -m inkling_server.maintenance logs --level ERROR --limit 20
+python -m inkling_server.maintenance logs --route /v1/chat/completions --sort duration_ms
+python -m inkling_server.maintenance recover --action restart --wait
+python -m inkling_server.maintenance status
+```
+
+The Studio launcher and native hosts start the supervisor. An existing service launched directly with Uvicorn needs to be relaunched through Studio to enable recovery. Maintenance reads the local database and stays available while the worker is offline. The supervisor checks the replacement through the status API. Persistent code or checkpoint problems still require correcting the underlying cause.
+
+Run `python -m benchmarks.gwc` from the repository to profile GWC rendering on demand. It benchmarks native markup, then builds both WASM apps and measures composer edits in isolated browsers with a 400-turn fixture. The command prints a request ID shared by three structured events.
+
+- `render.benchmark` records time, bytes and allocations per render.
+- `render.hotspot` records the twelve hottest source lines by inclusive CPU time across the native benchmark, plus the hottest sampled line in each remaining view file.
+- `render.composer` records median browser input-to-DOM-commit time and conversation-storage reads during the edits.
+
+Use `python -m inkling_server.maintenance logs --component frontend --event render.benchmark` to compare runs.
+
+The event table keeps approximately 50,000 recent records. The recovery ledger persists across restarts. Diagnostics use route templates and exception frame locations and omit request and response bodies, authorization headers, transcripts, and query strings. To use another database path, set `INKLING_DIAGNOSTICS_DB` for the hosts, backend, and maintenance client.
+
 ## Development & Tests
 
 ```powershell

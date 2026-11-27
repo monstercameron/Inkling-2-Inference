@@ -45,6 +45,12 @@ func TestVoiceBargeInDecisionsAndSentenceSplit(t *testing.T) {
 	if ResolveBargeInDecision("Actually summarize in 3 bullets") != BargeInInterruptSend {
 		t.Fatal("expected real prompt to interrupt and send")
 	}
+
+	cue1 := PickFallbackThinkingCue("Calculate $214,205 divided by 12", nil, 0)
+	cue2 := PickFallbackThinkingCue("Calculate $214,205 divided by 12", []string{cue1}, 0)
+	if cue1 == "" || cue2 == "" || cue1 == cue2 {
+		t.Fatalf("expected distinct non-empty fallback thinking cues, got %q and %q", cue1, cue2)
+	}
 }
 
 func TestChatDomainThreadOperationsAndAttachments(t *testing.T) {
@@ -75,9 +81,29 @@ func TestChatDomainThreadOperationsAndAttachments(t *testing.T) {
 	if !ok || len(forked.Messages) != 2 || forked.ID != "t2" {
 		t.Fatalf("unexpected fork: %+v", forked)
 	}
-	sys := BuildSystemMessages("You are Inkling.", "Prefers Go.", ComposerOptions{DialogMode: true}, true, true, false, BrowserState{})
-	if len(sys) < 4 {
-		t.Fatalf("expected system messages for persona, memory, search, fs, dialog; got %d", len(sys))
+	sys := BuildSystemMessages("You are Inkling.", "Prefers Go.", ComposerOptions{DialogMode: true}, true, true, false, true, BrowserState{})
+	if len(sys) < 5 {
+		t.Fatalf("expected system messages for persona, memory, search, fs, math rule, dialog; got %d", len(sys))
+	}
+	foundMathRule := false
+	foundDialogNumbers := false
+	for _, m := range sys {
+		if c, _ := m["content"].(string); strings.Contains(c, "STRICT MATH RULE") && strings.Contains(c, "math_calc") {
+			foundMathRule = true
+		}
+		if c, _ := m["content"].(string); strings.Contains(c, "SPOKEN DIALOG MODE") && strings.Contains(c, "SPELL OUT ALL NUMBERS") {
+			foundDialogNumbers = true
+		}
+	}
+	if !foundMathRule {
+		t.Fatalf("expected STRICT MATH RULE in system messages: %+v", sys)
+	}
+	if !foundDialogNumbers {
+		t.Fatalf("expected SPOKEN DIALOG MODE number-spelling rule in system messages: %+v", sys)
+	}
+	skills := BuildSkills(ComposerOptions{DialogMode: true}, false, false, false, false, false, false, false, false, false)
+	if len(skills) == 0 || skills[0].Name != "dialog_enhanced_speech" || !strings.Contains(skills[0].Instructions, "spell out numbers") {
+		t.Fatalf("expected dialog_enhanced_speech skill to require spelling out numbers: %+v", skills)
 	}
 
 	// Multi-round tool call collapses into ONE assistant render turn bubble
@@ -149,5 +175,45 @@ func TestWithTTSMetricsCopies(t *testing.T) {
 	}
 	if n := WithTTSMetrics(nil, 2, "magpie"); n.TTSRenderSeconds != 2 || n.TTSEngine != "magpie" {
 		t.Fatalf("nil input: %+v", n)
+	}
+}
+
+func TestPreviewText(t *testing.T) {
+	md := "# Studio Showcase\n\nHere is **bold text**, `inline_code`, and [Inkling](https://example.com).\n\n```go\nfmt.Println(1)\n```\n- item one\n| a | b |"
+	if got, want := PreviewText(md, 0), "Studio Showcase Here is bold text, inline_code, and Inkling. item one a b"; got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	if got := PreviewText("abcdefghij", 4); got != "abcd…" {
+		t.Fatalf("truncate: %q", got)
+	}
+}
+
+func TestGroupToolRunsAndNames(t *testing.T) {
+	err := ToolRunInfo{Name: "applet_preset_source", State: "error", Summary: "Unknown preset"}
+	ok := ToolRunInfo{Name: "web_search", State: "done", Summary: "3 results"}
+	g := GroupToolRuns([]ToolRunInfo{err, err, ok, err})
+	if len(g) != 3 || g[0].Count != 2 || g[1].Count != 1 || g[2].Count != 1 {
+		t.Fatalf("groups: %+v", g)
+	}
+	a := ToolRunInfo{Name: "x", State: "error", Summary: "HTTP 404: not found (request 4246019dfad229cd)"}
+	b := ToolRunInfo{Name: "x", State: "error", Summary: "\"HTTP 404: not found\" (request 082d45a3408b70b4)"}
+	if g := GroupToolRuns([]ToolRunInfo{a, b}); len(g) != 1 || g[0].Count != 2 {
+		t.Fatalf("request ids must not split groups: %+v", g)
+	}
+	if c := CleanToolSummary(a.Summary); c != "HTTP 404: not found" {
+		t.Fatalf("clean: %q", c)
+	}
+	if HumanizeToolName("applet_preset_source") != "Applet preset source" || HumanizeToolName("") != "" {
+		t.Fatal("humanize")
+	}
+}
+
+func TestOpenFenceFlag(t *testing.T) {
+	b := ParseMarkdown("Building it:\n```applet\n<div>hi</div>\n<scr")
+	if len(b) != 2 || b[1].Kind != BlockApplet || !b[1].Open || b[1].Raw != "<div>hi</div>\n<scr" {
+		t.Fatalf("open applet: %+v", b)
+	}
+	if done := ParseMarkdown("```applet\n<div/>\n```"); done[0].Open {
+		t.Fatal("closed fence reported open")
 	}
 }

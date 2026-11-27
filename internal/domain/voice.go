@@ -44,7 +44,91 @@ var (
 	disengagePhraseRe = regexp.MustCompile(`(?i)^(?:(?:oh|uh|um|okay|ok|alright|all right|well|sorry|actually|yeah|no)\s+)*(?:never\s*mind|disengage|cancel|continue|keep\s+going|keep\s+talking|go\s+on|carry\s+on|resume|as\s+you\s+were|forget\s+it|ignore\s+(?:that|me)|nothing|go\s+ahead|that'?s\s+all|dismiss)(?:[\s,.!?]*)$`)
 	stopSpeakingRe    = regexp.MustCompile(`(?i)^(?:(?:please|ok|okay|hey|just)\s+)*(?:stop|stop\s+talking|stop\s+speaking|be\s+quiet|quiet|hush|shut\s+up|mute|silence|enough)(?:[\s,.!?]*)$`)
 	sentenceEndRe     = regexp.MustCompile(`([.!?](?:["')\]]+)?(?:\s+|\n)|\n\n)`)
+	fallbackMathRe    = regexp.MustCompile(`(?i)\b(?:calculate|compute|math|equation|mortgage|interest|percent|sum|average|convert|solve)\b|\$\d|\d+%`)
+	fallbackSearchRe  = regexp.MustCompile(`(?i)\b(?:search|look\s+up|latest|news|weather|price|stock|current|today|online|browse)\b`)
+	fallbackCodeRe    = regexp.MustCompile("```" + `|(?i)\b(?:code|python|golang|rust|cuda|triton|bug|debug|refactor|function|api|kernel|script)\b`)
+	fallbackPlanRe    = regexp.MustCompile(`(?i)\b(?:remind|reminder|timer|alarm|schedule|plan|todo|checklist)\b`)
+	fallbackSupportRe = regexp.MustCompile(`(?i)\b(?:vent|stressed|overwhelmed|anxious|tired|frustrated|rough\s+day)\b`)
 )
+
+var fallbackThinkingCueBanks = map[string][]string{
+	"math_calculate": {
+		"Sure, let me crunch those numbers real quick.",
+		"Give me a second to run the math on that.",
+		"Let me work out the exact numbers for you.",
+		"Running the calculation right now.",
+	},
+	"web_search": {
+		"Sure thing, let me look that up for you.",
+		"Give me a moment to check the latest info.",
+		"Let me pull up what's current on that.",
+		"Checking online for that right now.",
+	},
+	"code_technical": {
+		"Let me trace through that logic for a second.",
+		"Give me a moment to work through the code.",
+		"Let me think through the cleanest way to build that.",
+		"On it, let me inspect how that fits together.",
+	},
+	"schedule_plan": {
+		"Sure, let me get that lined up for you.",
+		"Give me a second to organize the timing on that.",
+		"Let me get your schedule sorted out.",
+		"Setting that up right now.",
+	},
+	"personal_support": {
+		"I hear you, give me just a moment to think.",
+		"Let me take a second to give you a thoughtful answer.",
+		"Take a breath, let me sit with that for a second.",
+		"Thanks for sharing that, let me gather my thoughts.",
+	},
+	"general": {
+		"Let me think about that for a second.",
+		"Sure thing, let me look into that.",
+		"Good question, give me just a moment.",
+		"Let me work through that real quick.",
+		"Give me just a quick moment on that.",
+	},
+}
+
+// PickFallbackThinkingCue selects an intent-matched, non-repeating fallback thinking
+// voice line whenever the async backend KnowLine thinking-cue endpoint is unavailable or slow.
+func PickFallbackThinkingCue(prompt string, recent []string, seed int64) string {
+	key := "general"
+	switch {
+	case fallbackMathRe.MatchString(prompt):
+		key = "math_calculate"
+	case fallbackSearchRe.MatchString(prompt):
+		key = "web_search"
+	case fallbackCodeRe.MatchString(prompt):
+		key = "code_technical"
+	case fallbackPlanRe.MatchString(prompt):
+		key = "schedule_plan"
+	case fallbackSupportRe.MatchString(prompt):
+		key = "personal_support"
+	}
+	bank := fallbackThinkingCueBanks[key]
+	if len(bank) == 0 {
+		bank = fallbackThinkingCueBanks["general"]
+	}
+	avoid := make(map[string]bool, len(recent))
+	for _, r := range recent {
+		avoid[r] = true
+	}
+	candidates := make([]string, 0, len(bank))
+	for _, line := range bank {
+		if !avoid[line] {
+			candidates = append(candidates, line)
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = bank
+	}
+	if seed < 0 {
+		seed = -seed
+	}
+	return candidates[int(seed%int64(len(candidates)))]
+}
 
 func IsDisengagePhrase(text string) bool {
 	clean := strings.TrimSpace(text)

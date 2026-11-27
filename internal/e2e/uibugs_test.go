@@ -157,6 +157,11 @@ func TestUIBugThreadMenuNotClipped(t *testing.T) {
 		t.Helper()
 		menu := p.Locator(menuSel)
 		waitVisible(t, menu, desc+" menu")
+		// Measure the settled menu, not a frame of its pop-in animation.
+		if _, err := p.Evaluate(`() => document.getAnimations().forEach(a => { try { a.finish(); } catch (e) {} })`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(120 * time.Millisecond) // the reveal runs after the flip commits
 		mb, err := menu.BoundingBox()
 		if err != nil || mb == nil {
 			t.Fatalf("%s menu box: %v", desc, err)
@@ -172,10 +177,14 @@ func TestUIBugThreadMenuNotClipped(t *testing.T) {
 	// Like a person: scroll to the end of the list (rows may still be growing
 	// as their metadata renders, so repeat until the last row sits at the end),
 	// then open the last menu.
-	WaitUntil(t, 3*time.Second, "thread list scrolled to its end", func() bool {
-		return evalString(t, p, `() => { const n = document.querySelector('#sidebar nav.threads'); n.scrollTop = n.scrollHeight;
+	lastHeight := ""
+	WaitUntil(t, 4*time.Second, "thread list settled and scrolled to its end", func() bool {
+		v := evalString(t, p, `() => { const n = document.querySelector('#sidebar nav.threads'); n.scrollTop = n.scrollHeight;
 			const last = [...n.querySelectorAll('li.thread')].pop();
-			return Math.abs(last.getBoundingClientRect().bottom - n.getBoundingClientRect().bottom) < 3; }`) == "true"
+			return (Math.abs(last.getBoundingClientRect().bottom - n.getBoundingClientRect().bottom) < 3) + ':' + n.scrollHeight; }`)
+		stable := v == lastHeight // same height on two polls: nothing is still rendering in
+		lastHeight = v
+		return stable && strings.HasPrefix(v, "true:")
 	})
 	last := p.Locator("#sidebar nav.threads li.thread", playwright.PageLocatorOptions{HasText: "Thread 14"})
 	click(t, last.Locator("button.menu-trigger"), "last thread menu")

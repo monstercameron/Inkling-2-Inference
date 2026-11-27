@@ -2,6 +2,7 @@ package view
 
 import (
 	"fmt"
+	"slices"
 
 	. "github.com/monstercameron/GoWebComponents/v8/html/shorthand"
 	"github.com/monstercameron/GoWebComponents/v8/ui"
@@ -59,14 +60,16 @@ func MenuButton(p MenuButtonProps) ui.Node {
 			AttrIf(open.Get(), "aria-controls", menuID),
 			OnClick(func() { open.Set(!open.Get()) }),
 			OnKeyDown(func(e ui.Event) {
-				if k := keyInfo(e).Key; k == "ArrowDown" || k == "ArrowUp" {
+				if k := e.GetKey(); k == "ArrowDown" || k == "ArrowUp" {
 					e.PreventDefault()
 					open.Set(true)
 				}
 			}),
 			Icon(icon),
 		),
-		If(open.Get(), ui.CreateElement(menuList, menuListProps{Menu: p, MenuID: menuID, TriggerID: trigID, OnClose: onClose})),
+		ui.If(open.Get(), func() ui.Node {
+			return ui.CreateElement(menuList, menuListProps{Menu: p, MenuID: menuID, TriggerID: trigID, OnClose: onClose})
+		}),
 	)
 }
 
@@ -123,6 +126,7 @@ func menuList(p menuListProps) ui.Node {
 		for i, idx := range enabled {
 			if idx == cur {
 				pos = i
+				break
 			}
 		}
 		focus.FocusByID(itemID(enabled[(pos+delta+len(enabled))%len(enabled)]))
@@ -146,7 +150,7 @@ func menuList(p menuListProps) ui.Node {
 						}
 					}),
 					OnKeyDown(func(e ui.Event) {
-						switch keyInfo(e).Key {
+						switch e.GetKey() {
 						case "ArrowDown":
 							e.PreventDefault()
 							moveFrom(r.Index, 1)
@@ -215,7 +219,9 @@ func PopoverButton(p PopoverProps) ui.Node {
 			If(p.Hint != "", VisuallyHidden(p.Hint)),
 			Icon("down", "chev"),
 		),
-		If(open.Get(), ui.CreateElement(popoverPanel, popoverPanelProps{Popover: p, PanelID: panelID, OnClose: onClose})),
+		ui.If(open.Get(), func() ui.Node {
+			return ui.CreateElement(popoverPanel, popoverPanelProps{Popover: p, PanelID: panelID, OnClose: onClose})
+		}),
 	)
 }
 
@@ -239,7 +245,7 @@ func popoverPanel(p popoverPanelProps) ui.Node {
 			Role("dialog"),
 			AriaLabel(p.Popover.Label),
 			OnKeyDown(func(e ui.Event) {
-				if keyInfo(e).Key == "Escape" {
+				if e.GetKey() == "Escape" {
 					e.PreventDefault()
 					e.StopPropagation()
 					p.OnClose(true)
@@ -304,10 +310,6 @@ type SelectProps struct {
 
 // SelectInput renders a native select as its own component.
 func SelectInput(p SelectProps) ui.Node {
-	valid := make(map[string]bool, len(p.Options))
-	for _, v := range p.Options {
-		valid[v] = true
-	}
 	useSyncedValue(p.ID, p.Value)
 	return Select(
 		ID(p.ID), ClassStr("input"), Value(p.Value),
@@ -315,7 +317,7 @@ func SelectInput(p SelectProps) ui.Node {
 		OnChange(func(e ui.Event) {
 			// Only accept values the select offers; a transient reset during a
 			// re-render must never overwrite the real setting with "".
-			if v := e.GetValue(); valid[v] {
+			if v := e.GetValue(); slices.Contains(p.Options, v) {
 				p.OnChange(v)
 			}
 		}),

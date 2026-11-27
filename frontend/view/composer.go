@@ -7,6 +7,7 @@ import (
 	. "github.com/monstercameron/GoWebComponents/v8/html/shorthand"
 	"github.com/monstercameron/GoWebComponents/v8/ui"
 
+	"inkling-studio/frontend/internal/draft"
 	"inkling-studio/internal/domain"
 )
 
@@ -19,7 +20,8 @@ var EffortLevels = []string{"none", "minimal", "low", "medium", "high", "xhigh",
 func Composer(p ComposerProps) ui.Node {
 	tr := UseTr()
 	o := p.Options
-	canSend := strings.TrimSpace(p.Text) != "" || len(p.Attachments) > 0
+	prompt := draft.UseCurrent()
+	value := useComposerValue(prompt, p.Text, false)
 	enabled := 0
 	for _, on := range []bool{o.SearchEnabled, o.BrowserEnabled, o.FSEnabled, o.AppsEnabled, o.MCPEnabled && p.MCPToolCount > 0} {
 		if on {
@@ -45,18 +47,20 @@ func Composer(p ComposerProps) ui.Node {
 					p.OnSubmit()
 				}
 			}),
-			contents(If(len(p.Attachments) > 0, Ul(ClassStr("attachments"), Role("list"),
-				AriaLabel(tr.T("composer.attachmentsLabel", Args{"count": len(p.Attachments)})),
-				MapKeyedComponent(p.Attachments, func(a domain.Attachment) any { return a.ID }, func(a domain.Attachment) ui.Node {
-					return Li(ClassStr("att-chip"),
-						IfElse(a.Kind == "image",
-							Img(ClassStr("att-thumb"), Src(a.DataURL), altText(""), AriaHidden(true)),
-							Span(ClassStr("att-thumb is-file"), Icon("file"))),
-						Span(ClassStr("att-name"), a.Name),
-						IconButton("close", tr.T("composer.removeAttachment", Args{"name": a.Name}), func() { p.OnRemoveAttach(a.ID) }, ClassStr("icon-btn icon-btn-xs")),
-					)
-				}),
-			))),
+			contents(ui.If(len(p.Attachments) > 0, func() ui.Node {
+				return Ul(ClassStr("attachments"), Role("list"),
+					AriaLabel(tr.T("composer.attachmentsLabel", Args{"count": len(p.Attachments)})),
+					MapKeyedComponent(p.Attachments, func(a domain.Attachment) any { return a.ID }, func(a domain.Attachment) ui.Node {
+						return Li(ClassStr("att-chip"),
+							IfElse(a.Kind == "image",
+								Img(ClassStr("att-thumb"), Src(a.DataURL), altText(""), AriaHidden(true)),
+								Span(ClassStr("att-thumb is-file"), Icon("file"))),
+							Span(ClassStr("att-name"), a.Name),
+							IconButton("close", tr.T("composer.removeAttachment", Args{"name": a.Name}), func() { p.OnRemoveAttach(a.ID) }, ClassStr("icon-btn icon-btn-xs")),
+						)
+					}),
+				)
+			})),
 			Label(For(ComposerInputID), ClassStr("sr-only"), tr.T("composer.inputLabel")),
 			Textarea(
 				ID(ComposerInputID),
@@ -66,7 +70,7 @@ func Composer(p ComposerProps) ui.Node {
 				AriaDescribedBy("composer-hint"),
 				Attr("enterkeyhint", "send"),
 				Attr("spellcheck", "true"),
-				Value(p.Text),
+				value,
 				OnInput(func(e ui.Event) { p.OnInput(e.GetValue()) }),
 				OnKeyDown(func(e ui.Event) {
 					k := keyInfo(e)
@@ -78,7 +82,7 @@ func Composer(p ComposerProps) ui.Node {
 						if !k.Shift && !k.Alt {
 							e.PreventDefault()
 							live := e.GetValue()
-							if (strings.TrimSpace(live) != "" || strings.TrimSpace(p.Text) != "" || len(p.Attachments) > 0) && !p.Running {
+							if (strings.TrimSpace(live) != "" || (prompt == nil && strings.TrimSpace(p.Text) != "") || len(p.Attachments) > 0) && !p.Running {
 								p.OnSubmit()
 							}
 						}
@@ -122,31 +126,40 @@ func Composer(p ComposerProps) ui.Node {
 							},
 						}),
 					),
-					contents(If(p.TTSAvailable, ui.CreateElement(PopoverButton, PopoverProps{
-						ID:      "voice",
-						Icon:    "volume",
-						Label:   tr.T("voice.label"),
-						Badge:   When(o.AutoSpeak || o.DialogMode, "●"),
-						Hint:    When(o.AutoSpeak, tr.T("voice.autoSpeakOn")),
-						Align:   "end",
-						Content: ui.CreateElement(voicePanel, p),
-					}))),
+					contents(ui.If(p.TTSAvailable, func() ui.Node {
+						return ui.CreateElement(PopoverButton, PopoverProps{
+							ID:      "voice",
+							Icon:    "volume",
+							Label:   tr.T("voice.label"),
+							Badge:   When(o.AutoSpeak || o.DialogMode, "●"),
+							Hint:    When(o.AutoSpeak, tr.T("voice.autoSpeakOn")),
+							Align:   "end",
+							Content: ui.CreateElement(voicePanel, p),
+						})
+					})),
 				),
 				Div(ClassStr("composer-actions"),
-					contents(If(p.WakeAvailable, ui.CreateElement(IconButtonC, IconButtonProps{
-						Icon: "radio", Label: tr.T("composer.wakeWord", Args{"word": p.WakeWord}),
-						Pressed: ptr(p.Voice.WakeMode != "" && p.Voice.WakeMode != "off"),
-						Class:   ClassNames("icon-btn wake-btn", "wake-"+p.Voice.WakeMode),
-						OnClick: p.OnWake,
-					}))),
-					contents(If(p.STTAvailable, ui.CreateElement(IconButtonC, IconButtonProps{
-						Icon:    "mic",
-						Label:   map[bool]string{true: tr.T("composer.stopDictation"), false: tr.T("composer.dictate")}[recording],
-						Pressed: ptr(recording),
-						Class:   ClassNames("icon-btn mic-btn", "phase-"+p.Voice.Phase),
-						OnClick: p.OnMic,
-					}))),
-					ui.CreateElement(sendStopButton, sendStopProps{Running: p.Running, CanSend: canSend, OnStop: p.OnStop}),
+					contents(ui.If(p.WakeAvailable, func() ui.Node {
+						return ui.CreateElement(IconButtonC, IconButtonProps{
+							Icon: "radio", Label: tr.T("composer.wakeWord", Args{"word": p.WakeWord}),
+							Pressed: ptr(p.Voice.WakeMode != "" && p.Voice.WakeMode != "off"),
+							Class:   ClassNames("icon-btn wake-btn", "wake-"+p.Voice.WakeMode),
+							OnClick: p.OnWake,
+						})
+					})),
+					contents(ui.If(p.STTAvailable, func() ui.Node {
+						return ui.CreateElement(IconButtonC, IconButtonProps{
+							Icon:    "mic",
+							Label:   tr.T(pick(recording, "composer.stopDictation", "composer.dictate")),
+							Pressed: ptr(recording),
+							Class:   ClassNames("icon-btn mic-btn", "phase-"+p.Voice.Phase),
+							OnClick: p.OnMic,
+						})
+					})),
+					prompt.Action(p.Text, func(text string) ui.Node {
+						canSend := strings.TrimSpace(text) != "" || len(p.Attachments) > 0
+						return ui.CreateElement(sendStopButton, sendStopProps{Running: p.Running, CanSend: canSend, OnStop: p.OnStop})
+					}),
 				),
 			),
 		),
@@ -170,7 +183,7 @@ func sendStopButton(p sendStopProps) ui.Node {
 	}
 	return Button(
 		ClassStr(ClassNames("send-btn", When(p.Running, "is-stop"))),
-		Type(map[bool]string{true: "button", false: "submit"}[p.Running]),
+		Type(pick(p.Running, "button", "submit")),
 		AriaLabel(label), Title(label),
 		AttrIf(!p.Running, "aria-disabled", boolStr(!p.CanSend)),
 		OnClick(func(e ui.Event) {
@@ -179,7 +192,7 @@ func sendStopButton(p sendStopProps) ui.Node {
 				p.OnStop()
 			}
 		}),
-		IfElse(p.Running, Icon("stop"), Icon("send")),
+		Icon(pick(p.Running, "stop", "send")),
 	)
 }
 

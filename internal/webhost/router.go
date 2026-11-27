@@ -14,6 +14,7 @@ import (
 
 	gwcassets "inkling-studio/gwc_assets"
 	"inkling-studio/internal/backend"
+	"inkling-studio/internal/diagnostics"
 )
 
 // RuntimeInfo describes the host runtime environment for the GWC WASM frontend.
@@ -51,7 +52,7 @@ func NewHandler(sup *backend.Supervisor, mode string, trayActive bool, lanPort .
 		"/inkling-studio.ico": true,
 	}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return diagnostics.Trace(mode, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 
 		if p == "/_gwc/runtime" {
@@ -95,5 +96,5 @@ func NewHandler(sup *backend.Supervisor, mode string, trayActive bool, lanPort .
 		}
 
 		http.NotFound(w, r)
-	})
+	}))
 }

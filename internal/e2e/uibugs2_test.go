@@ -234,8 +234,19 @@ func TestUIBugChatFollowsNewTurns(t *testing.T) {
 	sendPrompt(t, p, "slow-stream again")
 	waitVisible(t, p.Locator(".msg-assistant.is-streaming"), "second stream")
 	time.Sleep(300 * time.Millisecond)
-	if _, err := p.Evaluate(`() => { document.getElementById('chat-scroll').scrollTop = 0; }`); err != nil {
+	// Scroll up like a reader: wheel over the transcript (an animated scroll).
+	box, err := p.Locator("#chat-scroll").BoundingBox()
+	if err != nil || box == nil {
+		t.Fatalf("chat box: %v", err)
+	}
+	if err := p.Mouse().Move(box.X+box.Width/2, box.Y+box.Height/2); err != nil {
 		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if err := p.Mouse().Wheel(0, -1500); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(60 * time.Millisecond)
 	}
 	WaitUntil(t, 8*time.Second, "second stream finished", func() bool {
 		n, _ := p.Locator(".msg-assistant.is-streaming").Count()

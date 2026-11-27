@@ -181,8 +181,237 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+_ONES = (
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+)
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_SCALES = ("", "thousand", "million", "billion", "trillion")
+_ORDINAL_IRREGULAR = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+_CURRENCY_INFO: dict[str, tuple[str, str, str | None, str | None]] = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "€": ("euro", "euros", "cent", "cents"),
+    "£": ("pound", "pounds", "penny", "pence"),
+    "¥": ("yen", "yen", None, None),
+}
+_SCALE_SUFFIX_WORDS = {"k": "thousand", "m": "million", "b": "billion", "t": "trillion"}
+
+
+def _under_thousand_to_words(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        return _TENS[tens] if rem == 0 else f"{_TENS[tens]}-{_ONES[rem]}"
+    hundreds, rem = divmod(n, 100)
+    head = f"{_ONES[hundreds]} hundred"
+    if rem == 0:
+        return head
+    return f"{head} and {_under_thousand_to_words(rem)}"
+
+
+def int_to_spoken_words(n: int) -> str:
+    """Convert an integer (up to trillions) into natural spoken English words."""
+    if n == 0:
+        return "zero"
+    if n < 0:
+        return f"minus {int_to_spoken_words(-n)}"
+    if n >= 10**15:
+        return " ".join(_ONES[int(ch)] for ch in str(n))
+    parts: list[str] = []
+    scale_idx = 0
+    rem = n
+    while rem > 0:
+        rem, chunk = divmod(rem, 1000)
+        if chunk:
+            chunk_words = _under_thousand_to_words(chunk)
+            scale = _SCALES[scale_idx]
+            parts.append(f"{chunk_words} {scale}".strip())
+        scale_idx += 1
+    parts.reverse()
+    if len(parts) >= 2 and (n % 1000) < 100 and (n % 1000) > 0:
+        return " ".join(parts[:-1]) + " and " + parts[-1]
+    return " ".join(parts)
+
+
+def _decimal_to_spoken_words(int_str: str, frac_str: str, *, negative: bool = False) -> str:
+    prefix = "minus " if negative else ""
+    whole = int_to_spoken_words(int(int_str.replace(",", "")))
+    digits = " ".join(_ONES[int(ch)] for ch in frac_str)
+    return f"{prefix}{whole} point {digits}"
+
+
+def _ordinal_to_spoken_words(n: int) -> str:
+    base = int_to_spoken_words(n)
+    if "-" in base:
+        head, tail = base.rsplit("-", 1)
+        sep = "-"
+    elif " " in base:
+        head, tail = base.rsplit(" ", 1)
+        sep = " "
+    else:
+        head, tail, sep = "", base, ""
+    if tail in _ORDINAL_IRREGULAR:
+        ord_tail = _ORDINAL_IRREGULAR[tail]
+    elif tail.endswith("y"):
+        ord_tail = tail[:-1] + "ieth"
+    else:
+        ord_tail = tail + "th"
+    return f"{head}{sep}{ord_tail}" if head else ord_tail
+
+
+_CURRENCY_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<neg>-)?(?P<sym>[$€£¥])(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?(?P<scale>[KkMmBbTt])?(?![A-Za-z0-9_])"
+)
+_PERCENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<neg>-)?(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?%"
+)
+_TIME_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])(?P<hour>[01]?\d|2[0-3]):(?P<minute>[0-5]\d)(?P<ampm>\s*[AaPp]\.?[Mm]\.?)?(?![A-Za-z0-9_:])"
+)
+_ORDINAL_RE = re.compile(r"(?<![A-Za-z0-9_-])(?P<num>\d{1,6})(?P<suf>st|nd|rd|th)(?![A-Za-z0-9_])", re.IGNORECASE)
+_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?P<a>\d{1,3}(?:,\d{3})+|\d+)\s*[-–—]\s*(?P<b>\d{1,3}(?:,\d{3})+|\d+)(?![A-Za-z0-9_.-])"
+)
+_SCALE_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?P<neg>-)?(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?(?P<scale>[MBT])(?![A-Za-z0-9_])"
+)
+_PLAIN_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?P<neg>(?:(?<=^)|(?<=[\s(\[\"']))-)?(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?(?![A-Za-z0-9_/]|(?:\.\d))"
+)
+
+
+def spell_out_numbers_for_speech(text: str) -> str:
+    """Convert numeric literals, currency amounts, percentages, times, and ordinals into spoken English words for TTS."""
+    if not text or not any(ch.isdigit() for ch in text):
+        return text
+
+    def _repl_currency(m: re.Match[str]) -> str:
+        neg = bool(m.group("neg"))
+        sym = m.group("sym")
+        whole_str = m.group("whole")
+        frac_str = m.group("frac")
+        scale = m.group("scale")
+        singular, plural, sub_sing, sub_plur = _CURRENCY_INFO[sym]
+        prefix = "minus " if neg else ""
+        if scale:
+            scale_word = _SCALE_SUFFIX_WORDS[scale.lower()]
+            if frac_str:
+                num_words = _decimal_to_spoken_words(whole_str, frac_str)
+            else:
+                num_words = int_to_spoken_words(int(whole_str.replace(",", "")))
+            return f"{prefix}{num_words} {scale_word} {plural}"
+        whole_val = int(whole_str.replace(",", ""))
+        if frac_str is not None and sub_sing and sub_plur and len(frac_str) <= 2:
+            cents_val = int(frac_str.ljust(2, "0"))
+            if whole_val == 0 and cents_val > 0:
+                c_unit = sub_sing if cents_val == 1 else sub_plur
+                return f"{prefix}{int_to_spoken_words(cents_val)} {c_unit}"
+            w_unit = singular if whole_val == 1 else plural
+            if cents_val == 0:
+                return f"{prefix}{int_to_spoken_words(whole_val)} {w_unit}"
+            c_unit = sub_sing if cents_val == 1 else sub_plur
+            return f"{prefix}{int_to_spoken_words(whole_val)} {w_unit} and {int_to_spoken_words(cents_val)} {c_unit}"
+        if frac_str is not None:
+            return f"{_decimal_to_spoken_words(whole_str, frac_str, negative=neg)} {plural}"
+        w_unit = singular if whole_val == 1 else plural
+        return f"{prefix}{int_to_spoken_words(whole_val)} {w_unit}"
+
+    def _repl_percent(m: re.Match[str]) -> str:
+        neg = bool(m.group("neg"))
+        whole_str = m.group("whole")
+        frac_str = m.group("frac")
+        if frac_str is not None:
+            return f"{_decimal_to_spoken_words(whole_str, frac_str, negative=neg)} percent"
+        prefix = "minus " if neg else ""
+        return f"{prefix}{int_to_spoken_words(int(whole_str.replace(',', '')))} percent"
+
+    def _repl_time(m: re.Match[str]) -> str:
+        hour = int(m.group("hour"))
+        minute = int(m.group("minute"))
+        ampm = (m.group("ampm") or "").strip()
+        hour_words = int_to_spoken_words(hour)
+        if minute == 0:
+            if ampm:
+                return f"{hour_words} {ampm}"
+            return f"{hour_words} o'clock"
+        min_words = f"oh {_ONES[minute]}" if minute < 10 else int_to_spoken_words(minute)
+        return f"{hour_words} {min_words} {ampm}".strip()
+
+    def _repl_ordinal(m: re.Match[str]) -> str:
+        num = int(m.group("num"))
+        if num == 0:
+            return m.group(0)
+        return _ordinal_to_spoken_words(num)
+
+    def _repl_range(m: re.Match[str]) -> str:
+        a = int(m.group("a").replace(",", ""))
+        b = int(m.group("b").replace(",", ""))
+        if a >= 10**12 or b >= 10**12:
+            return m.group(0)
+        return f"{int_to_spoken_words(a)} to {int_to_spoken_words(b)}"
+
+    def _repl_scale_num(m: re.Match[str]) -> str:
+        neg = bool(m.group("neg"))
+        whole_str = m.group("whole")
+        frac_str = m.group("frac")
+        scale_word = _SCALE_SUFFIX_WORDS[m.group("scale").lower()]
+        if frac_str is not None:
+            return f"{_decimal_to_spoken_words(whole_str, frac_str, negative=neg)} {scale_word}"
+        prefix = "minus " if neg else ""
+        return f"{prefix}{int_to_spoken_words(int(whole_str.replace(',', '')))} {scale_word}"
+
+    def _repl_plain_num(m: re.Match[str]) -> str:
+        neg = bool(m.group("neg"))
+        whole_str = m.group("whole")
+        frac_str = m.group("frac")
+        digits_only = whole_str.replace(",", "")
+        # Leave long digit strings (phone/ID/hash-like) or leading-zero codes (007, 04) alone.
+        if len(digits_only) > 12 or (len(digits_only) > 1 and digits_only.startswith("0")):
+            return m.group(0)
+        if frac_str is not None:
+            return _decimal_to_spoken_words(whole_str, frac_str, negative=neg)
+        prefix = "minus " if neg else ""
+        return f"{prefix}{int_to_spoken_words(int(digits_only))}"
+
+    out = _CURRENCY_RE.sub(_repl_currency, text)
+    out = _PERCENT_RE.sub(_repl_percent, out)
+    out = _TIME_RE.sub(_repl_time, out)
+    out = _ORDINAL_RE.sub(_repl_ordinal, out)
+    out = _RANGE_RE.sub(_repl_range, out)
+    out = _SCALE_NUM_RE.sub(_repl_scale_num, out)
+    out = _PLAIN_NUM_RE.sub(_repl_plain_num, out)
+    return out
+
+
 def prepare_text_for_speech(text: str) -> str:
-    """Clean Markdown / code / applets into natural spoken prose."""
+    """Clean Markdown / code / applets and spell out numbers into natural spoken prose."""
     if not text:
         return ""
     cleaned = str(text).replace("\r\n", "\n")
@@ -203,6 +432,7 @@ def prepare_text_for_speech(text: str) -> str:
     cleaned = re.sub(r"^\s*[-*+]\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"(\*\*|__|~~|\*)", "", cleaned)
     cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", "", cleaned)
+    cleaned = spell_out_numbers_for_speech(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > MAX_SPEECH_CHARS:
         cut = cleaned[:MAX_SPEECH_CHARS]

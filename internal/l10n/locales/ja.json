@@ -97,7 +97,11 @@
     "stopListening": "読み上げを停止",
     "ttft": "最初のトークン {seconds} 秒",
     "tps": "{rate} トークン/秒",
-    "tts": "音声 {seconds} 秒（{engine}）"
+    "tts": "音声 {seconds} 秒（{engine}）",
+    "toolRepeat": {
+      "plural": "count",
+      "other": "{count} 回実行"
+    }
   },
   "starters": {
     "heading": "はじめのヒント",
@@ -242,7 +246,14 @@
     "code": "コード",
     "reload": "再読み込み",
     "presetLoading": "アプリ「{name}」を読み込み中…",
-    "presetError": "アプリ「{name}」を読み込めませんでした：{error}"
+    "presetError": "アプリ「{name}」を読み込めませんでした：{error}",
+    "building": "アプリを作成中…",
+    "buildingChart": "グラフを描画中…",
+    "buildingSub": "Inkling がコードを書いています",
+    "buildLines": {
+      "plural": "count",
+      "other": "{count} 行"
+    }
   },
   "settings": {
     "title": "設定",
@@ -405,5 +416,55 @@
     "wakeTimeout": "ウェイクワードエンジンが時間内に応答しませんでした。",
     "asrTimeout": "ローカル音声認識が時間内に準備できませんでした。",
     "loadFailed": "Inkling を起動できませんでした。"
+  },
+  "mobile": {
+    "conn.online": "接続済み",
+    "conn.checking": "接続中…",
+    "conn.offline": "オフラインです",
+    "conn.offlineBody": "スマートフォンがオンラインに戻ると Inkling は再接続します。",
+    "conn.unreachable": "ノートPCに接続できません",
+    "conn.retryIn": "{seconds} 秒後に再試行します。",
+    "conn.retryNow": "今すぐ再試行",
+    "conn.laptopOffline": "ノートPCで Inkling が起動していません",
+    "conn.laptopOfflineBody": "ここから起動できます。数秒かかります。",
+    "conn.wake": "Inkling を起動",
+    "conn.waking": "起動中…",
+    "conn.signedOut": "サインアウト済み",
+    "pair.title": "ノートPCに接続",
+    "pair.body": "ノートPCの Inkling Remote に表示される 8 桁のコードを入力してください。チャットはこのスマートフォンに保存されます。",
+    "pair.codeLabel": "サインインコード",
+    "pair.connect": "接続",
+    "pair.connecting": "接続中…",
+    "pair.wrong": "コードが一致しません。ノートPCのコードを確認してください。",
+    "pair.rateLimited": "試行回数が多すぎます。1 分後にもう一度お試しください。",
+    "pair.unreachable": "ノートPCに接続できませんでした。Inkling Remote が起動していて、正しいネットワークに接続しているか確認してください。",
+    "pair.hint": "ノートPCで Inkling Remote のセットアップページを開き、「スマートフォンのサインインコードを表示」を選びます。",
+    "nav.label": "メインナビゲーション",
+    "nav.chats": "チャット",
+    "nav.settings": "設定",
+    "chats.title": "チャット",
+    "chats.new": "新しいチャット",
+    "chats.empty": "まだ会話がありません",
+    "chats.emptyBody": "下から始めましょう。会話はこのスマートフォンに保存されます。",
+    "chats.noMessages": "メッセージはまだありません",
+    "chats.options": "{title} のオプション",
+    "chats.delete": "削除",
+    "chat.back": "チャット一覧に戻る",
+    "chat.offlineQueued": "接続されていません。メッセージは入力欄に残っています。オンラインに戻ったら送信してください。",
+    "settings.laptop": "ノートPC",
+    "settings.connection": "接続",
+    "settings.model": "モデル",
+    "settings.address": "アドレス",
+    "settings.autoSpeak": "返信を読み上げる",
+    "settings.autoSpeakDesc": "返信が届くたびに Inkling が読み上げます。",
+    "settings.wake": "ウェイクワード",
+    "settings.wakeDesc": "アプリを開いている間「{word}」を聞き取ります。",
+    "settings.voiceUnavailable": "現在ノートPCで音声は利用できません。",
+    "settings.phone": "このスマートフォン",
+    "settings.privacy": "会話はこのスマートフォンにのみ保存されます。メッセージは Inkling Remote 経由でノートPCに届きます。",
+    "settings.signOut": "サインアウト",
+    "settings.version": "Inkling Remote {version}",
+    "toast.signedOut": "ノートPCからサインアウトしました",
+    "toast.chatDeleted": "会話を削除しました"
   }
 }

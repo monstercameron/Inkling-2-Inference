@@ -50,6 +50,8 @@ type GenerationSettings struct {
 	ContextCompaction   bool    `json:"context_compaction"`
 	CompactionThreshold float64 `json:"compaction_threshold"`
 	CompactionKeepTurns int     `json:"compaction_keep_turns"`
+	ToolRouting         *bool   `json:"tool_routing,omitempty"`
+	StatsTracking       *bool   `json:"stats_tracking,omitempty"`
 	ResponseFormat      string  `json:"response_format"`
 	JSONSchema          string  `json:"json_schema"`
 	SystemPrompt        string  `json:"system_prompt"`
@@ -179,6 +181,10 @@ type StudioStatus struct {
 	Notify  ToolCountBlock `json:"notify"`
 	Applets ToolCountBlock `json:"applets"`
 	Memory  ToolCountBlock `json:"memory"`
+	Journal ToolCountBlock `json:"journal"`
+	Notepad ToolCountBlock `json:"notepad"`
+	Stats   ToolCountBlock `json:"stats"`
+	Math    ToolCountBlock `json:"math"`
 }
 
 type RuntimeInfo struct {

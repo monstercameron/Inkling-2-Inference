@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import json
+import os
 import socket
 import time
 import uuid
@@ -16,15 +17,25 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from .errors import error_message
+from .diagnostics import RequestDiagnostics, capture_application_logs, record
 from .decision import DecisionRequest, DecisionService
+from .tool_router import format_routing_guidance, route_tools_with_decision
+from .thinking_cues import ThinkingCueSelector
 from .service import ModelService
 from .settings import Settings
 from .browser import BROWSER_TOOLS, BrowserSession
 from .filesystem import FS_TOOLS, call_fs_tool
 from .notifications import NOTIFY_TOOLS
-from .applets import APPLET_TOOLS
+from .applets import APPLET_TOOLS, call_applet_tool
+from .applet_actions import AppletActionStore
 from .applet_presets import APPLET_PRESETS, get_applet_preset, list_applet_presets
 from .memory import MEMORY_TOOLS, MemoryStore
+from .journal import JOURNAL_TOOLS, JournalStore
+from .notepad import NOTEPAD_TOOLS, NotepadStore
+from .prompt_stats import STATS_TOOLS, PromptStatsStore, PromptStatsTracker, extract_prompt_sample
+from .threads import ThreadStore
+from .math_engine import EQUATION_LIBRARY, MATH_TOOLS, call_math_tool, solve_equation
 from .voice import VOICE_TOOLS, VoiceManager
 from .web_search import SEARCH_TOOLS, SearchManager
 from .wake import WakeEngineSession, vad_available
@@ -33,27 +44,44 @@ from .mcp_server import handle_mcp_request
 from .structured import validate_format
 
 
+capture_application_logs()
 MODEL_ID = "inkling-2-mini"
 service = ModelService()
 decision_service = DecisionService()
 browser = BrowserSession()
 mcp_manager = McpManager()
 memory_store = MemoryStore()
+journal_store = JournalStore()
+notepad_store = NotepadStore()
+applet_action_store = AppletActionStore()
+stats_store = PromptStatsStore()
+thread_store = ThreadStore()
+stats_tracker = PromptStatsTracker(
+    stats_store,
+    decision_service_getter=lambda: decision_service,
+    is_llm_busy=lambda: bool(getattr(service, "is_busy", lambda: False)()),
+)
 voice_manager = VoiceManager(lambda: service.settings.voice)
+thinking_cue_selector = ThinkingCueSelector()
 search_manager = SearchManager(lambda: service.settings.search)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    record("INFO", "backend", "service.starting", "Starting backend services.")
+    stats_tracker.start()
     if service.settings.mcp_servers:
         await mcp_manager.sync(service.settings.mcp_servers)
     yield
+    await stats_tracker.stop()
+    thread_store.close()
     search_manager.close()
     await voice_manager.shutdown()
     await mcp_manager.shutdown()
     await decision_service.unload()
     await service.unload()
     await browser.shutdown()
+    record("INFO", "backend", "service.stopped", "Backend services shut down.")
 
 
 app = FastAPI(title="Inkling 2 Mini", lifespan=lifespan)
@@ -110,10 +138,27 @@ class _OpenAICorsAndCacheMiddleware:
 
 
 app.add_middleware(_OpenAICorsAndCacheMiddleware)
+app.add_middleware(RequestDiagnostics)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    identifier = request.scope.get("diagnostic_id", "")
+    message = f"An unexpected server error interrupted the request. Look up request {identifier} in diagnostics."
+    payload = {"detail": message}
+    if request.url.path.startswith("/v1/"):
+        payload = {"error": {"message": message, "type": "server_error", "param": None, "code": None}}
+    return JSONResponse(status_code=500, content=payload, headers={"X-Request-ID": identifier})
 
 
 @app.exception_handler(HTTPException)
 async def http_error(request: Request, exc: HTTPException):
+    request.scope["diagnostic_error"] = exc
+    if not exc.detail and exc.__cause__ is not None:
+        exc.detail = error_message(exc.__cause__)
+    if exc.detail in ("Load the model before generating a response.", "Requests must originate from Inkling Studio (localhost or LAN).",
+                      "Tool function names must be unique.", "The selected tool was not declared."):
+        request.scope["diagnostic_reason"] = exc.detail
     if request.url.path.startswith("/v1/"):
         kind = "server_error" if exc.status_code >= 500 else "invalid_request_error"
         return JSONResponse(status_code=exc.status_code,
@@ -123,8 +168,13 @@ async def http_error(request: Request, exc: HTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
+    request.scope["diagnostic_error"] = exc
+    codes = sorted({item["type"] for item in exc.errors()})
+    request.scope["diagnostic_reason"] = "Request validation failed (" + ", ".join(codes[:8]) + ")."
     if request.url.path.startswith("/v1/"):
-        return JSONResponse(status_code=400, content={"error": {"message": str(exc), "type": "invalid_request_error",
+        reasons = [f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}" for issue in exc.errors()[:5]]
+        message = "Invalid request. " + ". ".join(reasons)
+        return JSONResponse(status_code=400, content={"error": {"message": message, "type": "invalid_request_error",
                                                                  "param": None, "code": None}})
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
@@ -160,6 +210,13 @@ class NamedToolChoice(BaseModel):
 
 
 VALID_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+
+class DecisionRouteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=256)
+    tools: list[FunctionTool] = Field(min_length=1, max_length=254)
+    required: bool = False
 
 
 class ChatRequest(BaseModel):
@@ -233,6 +290,69 @@ class MemoryUpdatePayload(BaseModel):
     done: bool | None = None
 
 
+class JournalCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=10000)
+    title: str | None = Field(default=None, max_length=120)
+    entry_date: str | None = Field(default=None, max_length=16)
+    mood: str | None = Field(default=None, max_length=40)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+
+
+class JournalUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str | None = Field(default=None, min_length=1, max_length=10000)
+    title: str | None = Field(default=None, max_length=120)
+    entry_date: str | None = Field(default=None, max_length=16)
+    mood: str | None = Field(default=None, max_length=40)
+    tags: list[str] | None = Field(default=None, max_length=10)
+    append: bool = False
+
+
+class NotepadCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=20000)
+    title: str | None = Field(default=None, max_length=120)
+    key: str | None = Field(default=None, max_length=64)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    pinned: bool = False
+    append: bool = False
+
+
+class NotepadUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str | None = Field(default=None, min_length=1, max_length=20000)
+    title: str | None = Field(default=None, max_length=120)
+    key: str | None = Field(default=None, max_length=64)
+    tags: list[str] | None = Field(default=None, max_length=10)
+    pinned: bool | None = None
+    append: bool = False
+
+
+class AppletActionRunPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ThreadPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default="", max_length=128)
+    title: str = Field(default="", max_length=500)
+    title_custom: bool = False
+    title_refined: bool = False
+    archived: bool = False
+    created_at: int = 0
+    updated_at: int = 0
+    messages: list[dict[str, Any]] = Field(default_factory=list, max_length=2000)
+
+
+class ThreadSyncPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    threads: list[ThreadPayload] = Field(default_factory=list, max_length=500)
+    deleted_ids: list[str] = Field(default_factory=list, max_length=500)
+    since_rev: int = 0
+
+
 class VoiceTtsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=12000)
@@ -280,6 +400,14 @@ class VoiceToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class VoiceThinkingCueRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    prompt: str = Field(default="", max_length=4000)
+    history: list[str] = Field(default_factory=list, max_length=8)
+    dialog_mode: bool = False
+    recent: list[str] = Field(default_factory=list, max_length=16)
+
+
 class SearchToolCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=64)
@@ -287,7 +415,7 @@ class SearchToolCall(BaseModel):
 
 
 def api_error(error: Exception, status: int = 400):
-    raise HTTPException(status_code=status, detail=str(error)) from error
+    raise HTTPException(status_code=status, detail=error_message(error)) from error
 
 
 _LAN_IP_CACHE: tuple[float, list[str]] = (0.0, [])
@@ -360,23 +488,67 @@ def _with_capabilities(data: dict[str, Any]) -> dict[str, Any]:
     data["mcp"] = mcp_manager.status()
     data["fs"] = {"available": True, "tool_count": len(FS_TOOLS)}
     data["notify"] = {"available": True, "tool_count": len(NOTIFY_TOOLS)}
-    data["applets"] = {"available": True, "tool_count": len(APPLET_TOOLS), "preset_count": len(APPLET_PRESETS)}
+    data["applets"] = {
+        "available": True,
+        "tool_count": len(APPLET_TOOLS),
+        "preset_count": len(APPLET_PRESETS),
+        "action_count": applet_action_store.count(),
+    }
     data["memory"] = {"available": True, "tool_count": len(MEMORY_TOOLS), "item_count": memory_store.count()}
+    data["journal"] = {"available": True, "tool_count": len(JOURNAL_TOOLS), "item_count": journal_store.count()}
+    data["notepad"] = {"available": True, "tool_count": len(NOTEPAD_TOOLS), "item_count": notepad_store.count()}
+    data["stats"] = stats_tracker.status()
+    data["threads"] = {"available": True, "rev": thread_store.current_rev(), "count": thread_store.count()}
+    data["math"] = {"available": True, "tool_count": len(MATH_TOOLS), "equation_count": len(EQUATION_LIBRARY)}
     data["voice"] = voice_manager.status()
     data["search"] = search_manager.status()
+    data["embedded_host"] = os.environ.get("INKLING_EMBEDDED_PYTHON") == "1"
     data["lan_urls"] = [f"http://{ip}:8297" for ip in _lan_ipv4_addresses()]
     return data
 
 
 @app.get("/api/status")
 async def status():
-    return _with_capabilities(service.status())
+    return {"worker_pid": os.getpid(), **_with_capabilities(service.status())}
 
 
 def check_local_origin(request: Request):
     origin = request.headers.get("origin")
     if not _is_allowed_origin(origin, request.headers.get("host")):
         raise HTTPException(status_code=403, detail="Requests must originate from Inkling Studio (localhost or LAN).")
+
+
+class ClientDiagnostic(BaseModel):
+    event: Literal["http.failed", "stream.failed", "voice.failed", "storage.failed", "window.error", "window.unhandledrejection"]
+    source: Literal["dom.go", "main.go", "mobile_main.go", "voice.go"] | None = None
+    line: int | None = Field(default=None, ge=0, le=100000)
+
+
+@app.post("/api/diagnostics/client", status_code=204)
+async def client_diagnostic(body: ClientDiagnostic, request: Request):
+    check_local_origin(request)
+    messages = {"http.failed": "Browser API request failed.", "stream.failed": "Browser chat stream failed.",
+                "voice.failed": "Browser voice operation failed.", "storage.failed": "Browser local storage operation failed.",
+                "window.error": "The browser reported an uncaught runtime error.",
+                "window.unhandledrejection": "A browser promise rejected without an error handler."}
+    record("ERROR", "frontend", body.event, messages[body.event],
+           source=str(Path(__file__).resolve().parents[1] / "frontend" / body.source) if body.source else None,
+           line=body.line, function=body.event,
+           hint="Follow the request ID through the host and backend, then inspect the browser console.")
+    return Response(status_code=204)
+
+
+_BUILTIN_TOOL_NAMES = frozenset(
+    entry["function"]["name"]
+    for group in (MEMORY_TOOLS, JOURNAL_TOOLS, NOTEPAD_TOOLS, STATS_TOOLS, MATH_TOOLS,
+                  FS_TOOLS, SEARCH_TOOLS, BROWSER_TOOLS, VOICE_TOOLS)
+    for entry in group
+)
+
+
+def check_tool_request(request, name):
+    check_local_origin(request)
+    request.scope["diagnostic_tool"] = name if name in _BUILTIN_TOOL_NAMES else "unknown"
 
 
 check_browser_origin = check_local_origin
@@ -402,12 +574,53 @@ async def applet_tools():
     return {"tools": APPLET_TOOLS}
 
 
+@app.post("/api/applets/call")
+async def applet_call_route(call: MemoryToolCall, request: Request):
+    check_local_origin(request)
+    try:
+        return await asyncio.to_thread(call_applet_tool, applet_action_store, call.name, call.arguments)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/applets/actions")
+async def applet_actions_list_route(include_code: bool = False):
+    items = applet_action_store.list_actions(include_code=include_code)
+    return {"actions": items, "count": len(items)}
+
+
+@app.post("/api/applets/actions/{action_name}/run")
+async def applet_action_run_route(action_name: str, body: AppletActionRunPayload, request: Request):
+    check_local_origin(request)
+    try:
+        return await asyncio.to_thread(applet_action_store.run_action, action_name, body.payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/applets/actions/{action_name}")
+async def applet_action_delete_route(action_name: str, request: Request):
+    check_local_origin(request)
+    try:
+        removed = applet_action_store.delete_action(action_name)
+        return {"ok": True, "deleted": True, "action": removed}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
 @app.get("/api/applets/presets")
 async def applet_presets():
     return {"presets": list_applet_presets(include_html=True)}
 
 
 @app.get("/api/applets/presets/{preset_id}")
+@app.get("/api/applets/preset/{preset_id}")
 async def applet_preset_detail(preset_id: str):
     try:
         return get_applet_preset(preset_id)
@@ -477,7 +690,7 @@ async def memory_tools_route():
 
 @app.post("/api/memory/call")
 async def memory_call_route(call: MemoryToolCall, request: Request):
-    check_local_origin(request)
+    check_tool_request(request, call.name)
     try:
         return await asyncio.to_thread(memory_store.call_tool, call.name, call.arguments)
     except KeyError as exc:
@@ -486,9 +699,281 @@ async def memory_call_route(call: MemoryToolCall, request: Request):
         api_error(exc)
 
 
+@app.get("/api/journal")
+async def journal_list_route(
+    query: str | None = None,
+    tag: str | None = None,
+    mood: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 50,
+):
+    try:
+        entries = journal_store.list_entries(
+            query=query,
+            tag=tag,
+            mood=mood,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+        return {"entries": entries, "count": len(entries)}
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.post("/api/journal")
+async def journal_create_route(payload: JournalCreatePayload, request: Request):
+    check_local_origin(request)
+    try:
+        entry, created = journal_store.save_entry(
+            content=payload.content,
+            title=payload.title,
+            entry_date=payload.entry_date,
+            mood=payload.mood,
+            tags=payload.tags,
+        )
+        return {"entry": entry, "created": created}
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.put("/api/journal/{entry_id}")
+async def journal_update_route(entry_id: str, payload: JournalUpdatePayload, request: Request):
+    check_local_origin(request)
+    try:
+        entry, _ = journal_store.save_entry(
+            entry_id=entry_id,
+            content=payload.content,
+            title=payload.title,
+            entry_date=payload.entry_date,
+            mood=payload.mood,
+            tags=payload.tags,
+            append=payload.append,
+        )
+        return {"entry": entry}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/journal/{entry_id}")
+async def journal_delete_route(entry_id: str, request: Request):
+    check_local_origin(request)
+    try:
+        removed = journal_store.delete_entry(entry_id)
+        return {"deleted": True, "entry": removed}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/journal/tools")
+async def journal_tools_route():
+    return {"tools": JOURNAL_TOOLS}
+
+
+@app.post("/api/journal/call")
+async def journal_call_route(call: MemoryToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await asyncio.to_thread(journal_store.call_tool, call.name, call.arguments)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/notepad")
+async def notepad_list_route(
+    query: str | None = None,
+    tag: str | None = None,
+    pinned_only: bool = False,
+    limit: int = 50,
+):
+    notes = notepad_store.list_notes(query=query, tag=tag, pinned_only=pinned_only, limit=limit)
+    return {"notes": notes, "count": len(notes)}
+
+
+@app.post("/api/notepad")
+async def notepad_create_route(payload: NotepadCreatePayload, request: Request):
+    check_local_origin(request)
+    try:
+        note, created = notepad_store.save_note(
+            content=payload.content,
+            title=payload.title,
+            key=payload.key,
+            tags=payload.tags,
+            pinned=payload.pinned,
+            append=payload.append,
+        )
+        return {"note": note, "created": created}
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.put("/api/notepad/{note_id}")
+async def notepad_update_route(note_id: str, payload: NotepadUpdatePayload, request: Request):
+    check_local_origin(request)
+    try:
+        note, _ = notepad_store.save_note(
+            note_id=note_id,
+            content=payload.content,
+            title=payload.title,
+            key=payload.key,
+            tags=payload.tags,
+            pinned=payload.pinned,
+            append=payload.append,
+        )
+        return {"note": note}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/notepad/{note_id}")
+async def notepad_delete_route(note_id: str, request: Request):
+    check_local_origin(request)
+    try:
+        removed = notepad_store.delete_note(note_id=note_id)
+        return {"deleted": True, "note": removed}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/notepad/tools")
+async def notepad_tools_route():
+    return {"tools": NOTEPAD_TOOLS}
+
+
+@app.post("/api/notepad/call")
+async def notepad_call_route(call: MemoryToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await asyncio.to_thread(notepad_store.call_tool, call.name, call.arguments)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/stats/tools")
+async def stats_tools_route():
+    return {"tools": STATS_TOOLS}
+
+
+@app.get("/api/stats/trends")
+async def stats_trends_route(
+    window: str = "7d",
+    granularity: str = "daily",
+    include_hour_of_day: bool = True,
+    recent_limit: int = 15,
+):
+    data = await asyncio.to_thread(
+        stats_store.query_trends,
+        window=window,
+        granularity=granularity,
+        include_hour_of_day=include_hour_of_day,
+        recent_limit=recent_limit,
+    )
+    data["tracker"] = stats_tracker.status()
+    return data
+
+
+@app.post("/api/stats/call")
+async def stats_call_route(call: MemoryToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await asyncio.to_thread(stats_tracker.call_tool, call.name, call.arguments)
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/stats")
+async def stats_clear_route(request: Request):
+    check_local_origin(request)
+    cleared = await asyncio.to_thread(stats_store.clear)
+    return {"ok": True, "cleared": cleared}
+
+
+@app.get("/api/threads")
+async def threads_list_route(since_rev: int = 0):
+    try:
+        return await asyncio.to_thread(thread_store.list_threads, since_rev=since_rev)
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.post("/api/threads/sync")
+async def threads_sync_route(payload: ThreadSyncPayload, request: Request):
+    check_local_origin(request)
+    try:
+        raw_threads = [t.model_dump() for t in payload.threads]
+        return await asyncio.to_thread(
+            thread_store.sync_batch,
+            raw_threads,
+            payload.deleted_ids,
+            since_rev=payload.since_rev,
+        )
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.put("/api/threads/{thread_id}")
+async def threads_upsert_route(thread_id: str, payload: ThreadPayload, request: Request):
+    check_local_origin(request)
+    try:
+        return await asyncio.to_thread(
+            thread_store.upsert_thread,
+            payload.model_dump(),
+            thread_id=thread_id,
+        )
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.delete("/api/threads/{thread_id}")
+async def threads_delete_route(thread_id: str, request: Request, deleted_at: int | None = None):
+    check_local_origin(request)
+    try:
+        return await asyncio.to_thread(
+            thread_store.delete_thread,
+            thread_id,
+            deleted_at_ms=deleted_at,
+        )
+    except Exception as exc:
+        api_error(exc)
+
+
+@app.get("/api/math/tools")
+async def math_tools_route():
+    return {"tools": MATH_TOOLS}
+
+
+@app.get("/api/math/equations")
+async def math_equations_route():
+    return solve_equation(list_all=True)
+
+
+@app.post("/api/math/call")
+async def math_call_route(call: MemoryToolCall, request: Request):
+    check_tool_request(request, call.name)
+    try:
+        return await asyncio.to_thread(call_math_tool, call.name, call.arguments)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=408, detail=str(exc)) from exc
+    except Exception as exc:
+        api_error(exc)
+
+
 @app.post("/api/fs/call")
 async def fs_call(call: FsToolCall, request: Request):
-    check_local_origin(request)
+    check_tool_request(request, call.name)
     try:
         return await asyncio.to_thread(call_fs_tool, call.name, call.arguments)
     except Exception as exc:
@@ -508,7 +993,7 @@ async def search_tools_route():
 
 @app.post("/api/search/call")
 async def search_call_route(call: SearchToolCall, request: Request):
-    check_local_origin(request)
+    check_tool_request(request, call.name)
     try:
         return await search_manager.call_tool(call.name, call.arguments)
     except Exception as exc:
@@ -536,7 +1021,7 @@ async def browser_screenshot():
 
 @app.post("/api/browser/action")
 async def browser_action(action: BrowserAction, request: Request):
-    check_local_origin(request)
+    check_tool_request(request, action.name)
     try:
         result = await browser.call("action", action.name, action.arguments)
         # Browser JavaScript results can include values JSON cannot represent; serialize once directly.
@@ -630,7 +1115,10 @@ async def decision_status():
 async def systemone(body: DecisionRequest, request: Request):
     check_local_origin(request)
     try:
-        return await decision_service.decide_validated(body.model_dump(exclude_none=True))
+        payload = body.model_dump(exclude_none=True)
+        if isinstance(decision_service, DecisionService):
+            return await decision_service.decide_validated(payload)
+        return await decision_service.decide(payload)
     except ValueError as exc:
         api_error(exc)
     except Exception as exc:
@@ -646,6 +1134,26 @@ async def decision_load(request: Request):
         api_error(exc, status=503)
 
 
+@app.post("/api/decision/route")
+async def decision_route(body: DecisionRouteRequest, request: Request):
+    check_local_origin(request)
+    try:
+        tools = [t.model_dump(exclude_none=True) for t in body.tools]
+        decision = await route_tools_with_decision(
+            decision_service,
+            body.messages,
+            tools,
+            required=body.required,
+        )
+        return {
+            "ok": True,
+            **decision.to_metadata(),
+            "scores": {k: round(v, 4) for k, v in decision.scores.items()},
+        }
+    except Exception as exc:
+        api_error(exc, status=503)
+
+
 @app.post("/api/decision/unload")
 async def decision_unload(request: Request):
     check_local_origin(request)
@@ -657,7 +1165,10 @@ async def decision_unload(request: Request):
 async def load(request: Request):
     check_local_origin(request)
     try:
-        return _with_capabilities(await service.load())
+        loaded = await service.load()
+        if service.settings.generation.tool_routing:
+            decision_service.start_background_warm()
+        return _with_capabilities(loaded)
     except Exception as exc:
         api_error(exc)
 
@@ -722,7 +1233,7 @@ async def voice_tools_route():
 
 @app.post("/api/voice/call")
 async def voice_call_route(call: VoiceToolCall, request: Request):
-    check_local_origin(request)
+    check_tool_request(request, call.name)
     try:
         if call.name == "voice_list":
             data = voice_manager.list_voices(engine=call.arguments.get("engine"))
@@ -823,6 +1334,22 @@ async def voice_tts(payload: VoiceTtsRequest, request: Request):
         api_error(exc, status=503)
 
 
+@app.post("/api/voice/thinking-cue")
+async def voice_thinking_cue(payload: VoiceThinkingCueRequest, request: Request):
+    check_local_origin(request)
+    try:
+        cue = await thinking_cue_selector.pick(
+            decision_service,
+            payload.prompt,
+            history=payload.history,
+            dialog_mode=payload.dialog_mode,
+            recent_lines=payload.recent,
+        )
+        return cue.to_dict()
+    except Exception as exc:
+        api_error(exc, status=503)
+
+
 @app.websocket("/api/voice/stt/realtime")
 async def voice_stt_realtime(websocket: WebSocket):
     if not _is_allowed_origin(websocket.headers.get("origin"), websocket.headers.get("host")):
@@ -832,6 +1359,7 @@ async def voice_stt_realtime(websocket: WebSocket):
     try:
         base_url = await voice_manager.ensure_stt()
     except Exception as exc:
+        record("ERROR", "voice", "stt.start_failed", "Speech recognition could not start.", error=exc)
         await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
         await websocket.close(code=1011)
         return
@@ -853,8 +1381,8 @@ async def voice_stt_realtime(websocket: WebSocket):
                             await upstream.send(msg["text"])
                 except WebSocketDisconnect:
                     pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    record("WARNING", "voice", "relay.interrupted", "Could not forward microphone data.", error=exc)
 
             async def upstream_to_client():
                 try:
@@ -863,8 +1391,8 @@ async def voice_stt_realtime(websocket: WebSocket):
                             await websocket.send_bytes(msg)
                         else:
                             await websocket.send_text(msg)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    record("WARNING", "voice", "relay.interrupted", "Could not forward recognition results.", error=exc)
 
             t1 = asyncio.create_task(client_to_upstream())
             t2 = asyncio.create_task(upstream_to_client())
@@ -873,6 +1401,7 @@ async def voice_stt_realtime(websocket: WebSocket):
                 task.cancel()
             await asyncio.gather(t1, t2, return_exceptions=True)
     except Exception as exc:
+        record("ERROR", "voice", "session.failed", "Speech recognition relay failed.", error=exc)
         try:
             await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
         except Exception:
@@ -910,7 +1439,7 @@ async def voice_wake_ws(websocket: WebSocket):
             }
         )
     )
-    print(f"[wake] client connected (word={session.wake_word!r}, vad={session.vad_threshold})", flush=True)
+    record("INFO", "voice", "wake.connected", "Wake-word client connected.")
 
     async def _prewarm_stt():
         try:
@@ -918,11 +1447,11 @@ async def voice_wake_ws(websocket: WebSocket):
             st = voice_manager.status()
             if st["stt"]["available"] and st["stt"]["state"] == "unloaded":
                 await voice_manager.ensure_stt()
-                print("[wake] pre-warmed Nemotron ASR", flush=True)
+                record("DEBUG", "voice", "stt.ready", "Speech recognition is warm.")
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            record("WARNING", "voice", "stt.prewarm_failed", "Speech recognition warmup failed.", error=exc)
 
     prewarm_task = asyncio.create_task(_prewarm_stt())
     try:
@@ -941,7 +1470,7 @@ async def voice_wake_ws(websocket: WebSocket):
                 events = await session.process_pcm16(msg["bytes"])
                 for evt in events:
                     if evt.get("type") in ("wake.detected", "wake.command", "wake.ignored"):
-                        print(f"[wake] {evt.get('type')}: {evt.get('transcript', '')!r}", flush=True)
+                        record("DEBUG", "voice", evt["type"], "Wake-word detector changed state.")
                     await websocket.send_text(json.dumps(evt))
             elif msg.get("text") is not None:
                 try:
@@ -973,6 +1502,7 @@ async def voice_wake_ws(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     except Exception as exc:
+        record("ERROR", "voice", "session.failed", "Wake-word session failed.", error=exc)
         try:
             await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
         except Exception:
@@ -1042,6 +1572,8 @@ async def chat(request: ChatRequest):
         raise HTTPException(status_code=409, detail="Load the model before generating a response.")
     options = service.settings.generation.model_dump()
     options.pop("system_prompt", None)
+    tool_routing_enabled = bool(options.pop("tool_routing", True))
+    stats_tracking_enabled = bool(options.pop("stats_tracking", True))
     options.update(request.model_dump(exclude_none=True, include={"temperature", "top_p", "max_tokens", "reasoning_effort", "context_compaction", "compaction_threshold", "compaction_keep_turns"}))
     if request.reasoning_effort is None:
         if request.reasoningEffort is not None:
@@ -1091,15 +1623,50 @@ async def chat(request: ChatRequest):
     options["parallel_tool_calls"] = request.parallel_tool_calls is not False
     messages = request.messages
     instructions = []
+    route_meta: dict[str, Any] | None = None
+    if (
+        tool_routing_enabled
+        and len(options["tools"]) >= 2
+        and request.tool_choice != "none"
+        and not isinstance(request.tool_choice, NamedToolChoice)
+    ):
+        if decision_service.is_loaded():
+            route_decision = await route_tools_with_decision(
+                decision_service,
+                messages,
+                options["tools"],
+                required=required,
+            )
+            if route_decision.mode not in ("fallback", "passthrough_complex"):
+                options["tools"] = route_decision.selected_tools
+            if route_decision.mode != "fallback":
+                route_meta = route_decision.to_metadata()
+                if guidance := format_routing_guidance(route_decision):
+                    instructions.append(guidance)
+        else:
+            if getattr(service, "engine", None) is not None:
+                decision_service.start_background_warm()
     if required:
         instructions.append("You must respond by calling " + (f"the {name} function." if isinstance(request.tool_choice, NamedToolChoice) else "at least one of the available functions."))
+    if stats_tracking_enabled and getattr(service, "engine", None) is not None:
+        sample = extract_prompt_sample(
+            request.messages,
+            tool_top=(route_meta.get("top_tool") if route_meta else None),
+        )
+        if sample is not None:
+            stats_tracker.enqueue(sample)
     if request.parallel_tool_calls is False and options["tools"]:
         instructions.append("Call no more than one function in this response.")
     if request.skills:
         skill_text = "\n\n".join(f"Skill: {skill.name}\n{skill.instructions}" for skill in request.skills)
         instructions.append("Use these client-provided skill instructions when relevant:\n\n" + skill_text)
     if instructions:
-        messages = [{"role": "system", "content": "\n\n".join(instructions)}, *messages]
+        # Place auxiliary guidance/skills AFTER any leading client system messages so the
+        # primary system prompt (personality, math rules, automation rules) stays first.
+        insert_at = 0
+        while insert_at < len(messages) and messages[insert_at].get("role") == "system":
+            insert_at += 1
+        messages = [*messages[:insert_at], {"role": "system", "content": "\n\n".join(instructions)}, *messages[insert_at:]]
     stops = [request.stop] if isinstance(request.stop, str) else (request.stop or [])
     if len(stops) > 4 or any(not item for item in stops):
         raise HTTPException(status_code=400, detail="Provide up to four non-empty stop strings.")
@@ -1138,14 +1705,18 @@ async def chat(request: ChatRequest):
                         if calls:
                             yield b"data: " + json.dumps(chunk({"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}), ensure_ascii=False).encode("utf-8") + b"\n\n"
                         final_chunk = chunk({}, event.data.get("finish_reason", "stop"))
-                        if event.data.get("metrics"):
-                            final_chunk["metrics"] = event.data["metrics"]
+                        if event.data.get("metrics") or route_meta:
+                            m = dict(event.data.get("metrics") or {})
+                            if route_meta:
+                                m["tool_route"] = route_meta
+                            final_chunk["metrics"] = m
                         yield b"data: " + json.dumps(final_chunk).encode("utf-8") + b"\n\n"
                         if request.stream_options and request.stream_options.get("include_usage"):
                             usage = {"id": completion_id, "object": "chat.completion.chunk", "created": created,
                                      "model": MODEL_ID, "choices": [], "usage": event.data.get("usage", {})}
                             yield b"data: " + json.dumps(usage).encode("utf-8") + b"\n\n"
             except RuntimeError as exc:
+                record("ERROR", "inference", "stream.failed", "Chat stream ended before completion.", error=exc)
                 yield b"data: " + json.dumps({"error": {"message": str(exc), "type": "inference_error"}}).encode("utf-8") + b"\n\n"
             yield b"data: [DONE]\n\n"
 
@@ -1189,8 +1760,11 @@ async def chat(request: ChatRequest):
                "choices": [{"index": 0, "message": message,
                             "finish_reason": result.get("finish_reason", "stop")}],
                "usage": result.get("usage", {})}
-    if result.get("metrics"):
-        payload["metrics"] = result["metrics"]
+    if result.get("metrics") or route_meta:
+        m = dict(result.get("metrics") or {})
+        if route_meta:
+            m["tool_route"] = route_meta
+        payload["metrics"] = m
     return payload
 
 

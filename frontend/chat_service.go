@@ -153,6 +153,16 @@ func (cr *ChatRunner) IsRunning(threadID string) bool {
 	return ok
 }
 
+func (cr *ChatRunner) RunningIDs() map[string]bool {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	out := make(map[string]bool, len(cr.cancels))
+	for id := range cr.cancels {
+		out[id] = true
+	}
+	return out
+}
+
 func (cr *ChatRunner) Abort(threadID string) bool {
 	cr.mu.Lock()
 	cancel, ok := cr.cancels[threadID]
@@ -281,8 +291,31 @@ func (cr *ChatRunner) Run(
 			})
 		}
 		if wantVoice {
+			var latestPrompt string
+			var recentHistory []string
+			for i := len(thread.Messages) - 2; i >= 0; i-- {
+				m := thread.Messages[i]
+				if m.Error || m.Role == "tool" {
+					continue
+				}
+				txt := strings.TrimSpace(m.Content)
+				if txt == "" {
+					continue
+				}
+				if latestPrompt == "" && m.Role == "user" {
+					latestPrompt = txt
+					continue
+				}
+				if latestPrompt != "" && len(recentHistory) < 2 {
+					roleLabel := "User"
+					if m.Role == "assistant" {
+						roleLabel = "Assistant"
+					}
+					recentHistory = append([]string{roleLabel + ": " + domain.PreviewText(txt, 220)}, recentHistory...)
+				}
+			}
 			speech = vc.StartStreamingSpeech(respMsg.ID, onSpeechMetrics)
-			speech.StartThinkingMask(vc)
+			speech.StartThinkingMask(vc, latestPrompt, recentHistory, opts.DialogMode)
 		}
 
 		// Gather enabled tool schemas concurrently; static backend tool catalogs are cached
@@ -310,7 +343,7 @@ func (cr *ChatRunner) Run(
 			}
 			return nil
 		}
-		var browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, voiceTools, searchTools []map[string]any
+		var browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools []map[string]any
 		var wg sync.WaitGroup
 		fetchAsync := func(enabled bool, path string, cacheable bool, dst *[]map[string]any) {
 			if !enabled {
@@ -337,6 +370,10 @@ func (cr *ChatRunner) Run(
 		fetchAsync(st.Notify.ToolCount > 0, "/api/notify/tools", true, &notifyTools)
 		fetchAsync(opts.AppsEnabled && st.Applets.ToolCount > 0, "/api/applets/tools", true, &appletTools)
 		fetchAsync(st.Memory.ToolCount > 0, "/api/memory/tools", true, &memoryTools)
+		fetchAsync(st.Journal.ToolCount > 0, "/api/journal/tools", true, &journalTools)
+		fetchAsync(st.Notepad.ToolCount > 0, "/api/notepad/tools", true, &notepadTools)
+		fetchAsync(st.Stats.ToolCount > 0, "/api/stats/tools", true, &statsTools)
+		fetchAsync(st.Math.ToolCount > 0, "/api/math/tools", true, &mathTools)
 		fetchAsync(st.Voice.ToolCount > 0, "/api/voice/tools", true, &voiceTools)
 		fetchAsync(opts.SearchEnabled && st.Search.ToolCount > 0, "/api/search/tools", true, &searchTools)
 		wg.Wait()
@@ -358,18 +395,19 @@ func (cr *ChatRunner) Run(
 		notifySet := nameSet(notifyTools)
 		appletSet := nameSet(appletTools)
 		memorySet := nameSet(memoryTools)
+		journalSet := nameSet(journalTools)
+		notepadSet := nameSet(notepadTools)
+		statsSet := nameSet(statsTools)
+		mathSet := nameSet(mathTools)
 		voiceSet := nameSet(voiceTools)
 		searchSet := nameSet(searchTools)
 
 		allTools := make([]map[string]any, 0)
-		for _, g := range [][]map[string]any{browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, voiceTools, searchTools} {
+		for _, g := range [][]map[string]any{browserTools, fsTools, mcpTools, notifyTools, appletTools, memoryTools, journalTools, notepadTools, statsTools, mathTools, voiceTools, searchTools} {
 			allTools = append(allTools, g...)
 		}
 
-		maxRounds := 2
-		if len(searchTools) > 0 {
-			maxRounds = 4
-		}
+		maxRounds := 5
 		if len(browserTools) > 0 {
 			maxRounds = 8
 		}
@@ -391,6 +429,7 @@ func (cr *ChatRunner) Run(
 				len(searchTools) > 0,
 				len(fsTools) > 0,
 				len(browserTools) > 0,
+				len(mathTools) > 0,
 				browserState,
 			)
 			apiMsgs := append([]map[string]any(nil), sysMsgs...)
@@ -414,6 +453,10 @@ func (cr *ChatRunner) Run(
 				len(fsTools) > 0,
 				len(notifyTools) > 0,
 				len(memoryTools) > 0,
+				len(journalTools) > 0,
+				len(notepadTools) > 0,
+				len(statsTools) > 0,
+				len(mathTools) > 0,
 				len(voiceTools) > 0,
 			)
 			body := map[string]any{
@@ -578,6 +621,14 @@ func (cr *ChatRunner) Run(
 					if cb.OnMemorySync != nil {
 						cb.OnMemorySync()
 					}
+				case journalSet[c.Function.Name]:
+					toolErr = httpJSON(http.MethodPost, "/api/journal/call", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
+				case notepadSet[c.Function.Name]:
+					toolErr = httpJSON(http.MethodPost, "/api/notepad/call", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
+				case statsSet[c.Function.Name]:
+					toolErr = httpJSON(http.MethodPost, "/api/stats/call", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
+				case mathSet[c.Function.Name]:
+					toolErr = httpJSON(http.MethodPost, "/api/math/call", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
 				case voiceSet[c.Function.Name]:
 					toolErr = httpJSON(http.MethodPost, "/api/voice/call", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
 					if c.Function.Name == "voice_set" && cb.OnVoiceChanged != nil {
@@ -724,8 +775,10 @@ func (cr *ChatRunner) Run(
 						}
 					}
 				case appletSet[c.Function.Name]:
-					preset := fmt.Sprint(args["preset"])
-					toolErr = httpJSON(http.MethodGet, "/api/applets/preset/"+preset, nil, &result)
+					toolErr = httpJSON(http.MethodPost, "/api/applets/call", map[string]any{
+						"name":      c.Function.Name,
+						"arguments": args,
+					}, &result)
 				default:
 					toolErr = fmt.Errorf("tool %s is not enabled", c.Function.Name)
 				}

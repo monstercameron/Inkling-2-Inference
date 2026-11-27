@@ -43,7 +43,10 @@ func SettingsDialog(p SettingsProps) ui.Node {
 	}, p.Tab, p.Open)
 	// The overlay mounts only while open: AccessibleOverlay's own hook count
 	// differs between its open and closed states.
-	return If(p.Open, ui.CreateElement(ui.AccessibleOverlay, ui.AccessibleOverlayProps{
+	if !p.Open {
+		return nil
+	}
+	return ui.CreateElement(ui.AccessibleOverlay, ui.AccessibleOverlayProps{
 		Open:                 true,
 		Target:               ui.PortalTarget{Selector: "#" + OverlayRootID},
 		AppRootSelector:      "#" + AppShellID,
@@ -64,7 +67,7 @@ func SettingsDialog(p SettingsProps) ui.Node {
 		SurfaceClass:         "dialog dialog-settings",
 		OnDismiss:            p.OnClose,
 		Child:                ui.CreateElement(SettingsBody, p),
-	}))
+	})
 }
 
 func currentTab(tab string) string {
@@ -90,6 +93,23 @@ func SettingsBody(p SettingsProps) ui.Node {
 	for i, t := range SettingsTabs {
 		rows = append(rows, tabRow{Tab: t, Index: i, Active: t.ID == active})
 	}
+	var panel ui.Node
+	switch active {
+	case "appearance":
+		panel = ui.CreateElement(appearancePanel, p)
+	case "model":
+		panel = ui.CreateElement(modelPanel, p)
+	case "generation":
+		panel = ui.CreateElement(generationPanel, p)
+	case "voice":
+		panel = ui.CreateElement(voicePanelSettings, p)
+	case "search":
+		panel = ui.CreateElement(searchPanel, p)
+	case "integrations":
+		panel = ui.CreateElement(integrationsPanel, p)
+	case "memory":
+		panel = ui.CreateElement(memoryPanel, p)
+	}
 	return Div(ClassStr("dialog-inner"),
 		Header(ClassStr("dialog-head"),
 			Div(H2(ID("settings-title"), tr.T("settings.title")), P(ID("settings-desc"), ClassStr("muted"), tr.T("settings.desc"))),
@@ -113,7 +133,7 @@ func SettingsBody(p SettingsProps) ui.Node {
 						OnKeyDown(func(e ui.Event) {
 							n := len(SettingsTabs)
 							next := -1
-							switch keyInfo(e).Key {
+							switch e.GetKey() {
 							case "ArrowDown", "ArrowRight":
 								next = (r.Index + 1) % n
 							case "ArrowUp", "ArrowLeft":
@@ -135,15 +155,7 @@ func SettingsBody(p SettingsProps) ui.Node {
 			),
 			Section(ID("settings-panel-"+active), ClassStr("tabpanel"), Role("tabpanel"), AriaLabelledBy("settings-tab-"+active), TabIndex(0),
 				H3(ClassStr("panel-title"), tr.T("settings.tab."+active)),
-				WithKey(Switch(active,
-					Case("appearance", ui.CreateElement(appearancePanel, p)),
-					Case("model", ui.CreateElement(modelPanel, p)),
-					Case("generation", ui.CreateElement(generationPanel, p)),
-					Case("voice", ui.CreateElement(voicePanelSettings, p)),
-					Case("search", ui.CreateElement(searchPanel, p)),
-					Case("integrations", ui.CreateElement(integrationsPanel, p)),
-					Case("memory", ui.CreateElement(memoryPanel, p)),
-				), active),
+				WithKey(panel, active),
 			),
 		),
 		Footer(ClassStr("dialog-foot"),
@@ -232,7 +244,7 @@ func modelPanel(p SettingsProps) ui.Node {
 					Button(ClassStr("btn btn-sm"), Type("button"), Disabled(p.Busy || m.State == ModelUnloaded), OnClick(p.OnUnloadModel), Span(tr.T("model.unload"))),
 				),
 			),
-			If(m.State == ModelLoading, LoadBar(tr, m)),
+			ui.If(m.State == ModelLoading, func() ui.Node { return LoadBar(tr, m) }),
 			If(m.HasGPU, P(ClassStr("hint"), tr.T("model.gpuLong", Args{"used": tr.Num(m.GPUUsedGiB, 1), "total": tr.Num(m.GPUTotalGiB, 0)}))),
 			If(m.HasSystemRAM, P(ClassStr("hint"), tr.T("settings.systemMemory", Args{"ram": tr.Num(m.RAMAvailGiB, 1), "commit": tr.Num(m.CommitGiB, 1)}))),
 			If(m.Error != "", Div(ClassStr("banner banner-error"), Role("alert"), Icon("alert", "banner-icon"), P(ClassStr("banner-text"), m.Error))),
@@ -440,18 +452,18 @@ func integrationsPanel(p SettingsProps) ui.Node {
 
 func memoryPanel(p SettingsProps) ui.Node {
 	tr := UseTr()
-	return IfElse(len(p.Memories) == 0,
-		Div(ClassStr("empty-note"), Icon("bookmark"), P(tr.T("memory.empty"))),
-		Div(ClassStr("stack"),
-			P(ClassStr("hint"), tr.T("memory.intro", Args{"count": len(p.Memories)})),
-			Ul(ClassStr("memory-list"), Role("list"),
-				MapKeyedComponent(p.Memories, func(m domain.MemoryItem) any { return m.ID }, func(m domain.MemoryItem) ui.Node {
-					return Li(ClassStr("memory-row"),
-						Div(ClassStr("memory-copy"), Strong(fmt.Sprintf("%s · %s", m.Category, m.Key)), P(m.Content)),
-						IconButton("trash", tr.T("memory.delete", Args{"key": m.Key}), func() { p.OnDeleteMemory(m.ID) }, ClassStr("icon-btn icon-btn-sm danger")),
-					)
-				}),
-			),
+	if len(p.Memories) == 0 {
+		return Div(ClassStr("empty-note"), Icon("bookmark"), P(tr.T("memory.empty")))
+	}
+	return Div(ClassStr("stack"),
+		P(ClassStr("hint"), tr.T("memory.intro", Args{"count": len(p.Memories)})),
+		Ul(ClassStr("memory-list"), Role("list"),
+			MapKeyedComponent(p.Memories, func(m domain.MemoryItem) any { return m.ID }, func(m domain.MemoryItem) ui.Node {
+				return Li(ClassStr("memory-row"),
+					Div(ClassStr("memory-copy"), Strong(fmt.Sprintf("%s · %s", m.Category, m.Key)), P(m.Content)),
+					IconButton("trash", tr.T("memory.delete", Args{"key": m.Key}), func() { p.OnDeleteMemory(m.ID) }, ClassStr("icon-btn icon-btn-sm danger")),
+				)
+			}),
 		),
 	)
 }

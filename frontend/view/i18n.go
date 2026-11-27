@@ -1,6 +1,7 @@
 package view
 
 import (
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -100,19 +101,18 @@ func (t Loc) T(full string, args ...Args) string {
 	// Fractional numbers are formatted for the active locale ("1,3" in German);
 	// integers pass through unchanged so plural selection still works.
 	if len(args) > 0 {
-		formatted := make([]Args, len(args))
-		for i, a := range args {
-			out := make(Args, len(a))
-			for k, v := range a {
-				if f, isFloat := v.(float64); isFloat {
-					out[k] = t.Num(f, 1)
-				} else {
-					out[k] = v
+		var formatted Args
+		for k, v := range args[0] {
+			if f, ok := v.(float64); ok {
+				if formatted == nil {
+					formatted = maps.Clone(args[0])
 				}
+				formatted[k] = t.Num(f, 1)
 			}
-			formatted[i] = out
 		}
-		args = formatted
+		if formatted != nil {
+			return t.rt.T(ns, key, formatted)
+		}
 	}
 	return t.rt.T(ns, key, args...)
 }

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .diagnostics import record
 from .settings import DEFAULT_MODELS_DIR
 
 MODEL_ID = "PelaAI/KnowLine-4B-Gen5.5"
@@ -54,8 +55,16 @@ class DecisionService:
         self.path = path
         self._lock = threading.Lock()
         self._engine = None
+        self._loading = False
+        self._warm_task: asyncio.Task[Any] | None = None
         self._error = None
         self._installed_cache: tuple[float, bool] | None = None
+
+    def is_loaded(self) -> bool:
+        return self._engine is not None
+
+    def is_loading(self) -> bool:
+        return self._loading
 
     def _is_installed(self, *, force: bool = False) -> bool:
         now = time.monotonic()
@@ -71,14 +80,36 @@ class DecisionService:
         return ok
 
     def status(self):
+        state = "loaded" if self._engine is not None else ("loading" if self._loading else "unloaded")
         return {"model": MODEL_ID, "installed": self._is_installed(),
-                "state": "loaded" if self._engine is not None else "unloaded", "error": self._error}
+                "state": state, "error": self._error}
+
+    def start_background_warm(self) -> bool:
+        """Trigger a single non-blocking warm-up task if installed and not already loaded/warming."""
+        if self._engine is not None or self._loading or not self._is_installed():
+            return False
+        if self._warm_task is not None and not self._warm_task.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _runner():
+            try:
+                await self.warm()
+            except Exception:
+                pass
+
+        self._warm_task = loop.create_task(_runner())
+        return True
 
     def _load(self):
         if self._engine is not None:
             return
         if not self._is_installed(force=True):
             raise RuntimeError("KnowLine is not installed; download the model files before loading it.")
+        self._loading = True
         # These are the model publisher's MIT-licensed serving files, installed with the checkpoint.
         sys.path.insert(0, str(self.path))
         try:
@@ -103,6 +134,7 @@ class DecisionService:
             backend.score = score
             self._engine = module.KnowLine(tokenizer, backend, workers=1, layout=Layout(read_twice=True))
         finally:
+            self._loading = False
             sys.path.remove(str(self.path))
 
     def _run(self, payload: dict):
@@ -115,6 +147,7 @@ class DecisionService:
                 return {"model": MODEL_ID, "answers": answers, "usage": usage,
                         "inference_ms": round((time.perf_counter() - start) * 1000, 2)}
             except Exception as exc:
+                record("ERROR", "decision", "decision.failed", "Decision model operation failed.", error=exc)
                 self._error = str(exc)
                 raise
 

@@ -5,11 +5,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall/js"
@@ -25,7 +30,54 @@ func makeID(prefix string) string {
 	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixMilli(), n)
 }
 
-func httpJSON(method, path string, body any, out any) error {
+func diagnosticID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	return hex.EncodeToString(id[:])
+}
+
+func init() {
+	for _, kind := range []string{"error", "unhandledrejection"} {
+		callback := js.FuncOf(func(js.Value, []js.Value) any {
+			clientFailure("window."+kind, diagnosticID())
+			return nil
+		})
+		js.Global().Call("addEventListener", kind, callback)
+	}
+}
+
+func clientFailure(event, id string) {
+	_, file, line, _ := runtime.Caller(1)
+	source := filepath.Base(file)
+	js.Global().Get("console").Call("error", js.ValueOf(map[string]any{"level": "ERROR", "component": "frontend", "event": event,
+		"request_id": id, "source": source, "line": line}))
+	go func() {
+		body, _ := json.Marshal(map[string]any{"event": event, "source": source, "line": line})
+		req, err := http.NewRequest("POST", "/api/diagnostics/client", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-ID", id)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if res, err := http.DefaultClient.Do(req.WithContext(ctx)); err == nil {
+			res.Body.Close()
+		}
+	}()
+}
+
+func httpJSON(method, path string, body any, out any) (resultErr error) {
+	id := diagnosticID()
+	responseRejected := false
+	defer func() {
+		if resultErr != nil {
+			if !responseRejected {
+				clientFailure("http.failed", id)
+			}
+			resultErr = fmt.Errorf("%w (request %s)", resultErr, id)
+		}
+	}()
 	var r io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -38,6 +90,7 @@ func httpJSON(method, path string, body any, out any) error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("X-Request-ID", id)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -51,6 +104,7 @@ func httpJSON(method, path string, body any, out any) error {
 		return err
 	}
 	if resp.StatusCode >= 400 {
+		responseRejected = true
 		var errObj struct {
 			Detail string `json:"detail"`
 			Error  *struct {
@@ -74,7 +128,14 @@ func httpJSON(method, path string, body any, out any) error {
 }
 
 // fetchSSEStream streams Server-Sent Events from POST path using browser fetch + ReadableStream.
-func fetchSSEStream(ctx context.Context, path string, payload any, onData func(jsonLine string) error) error {
+func fetchSSEStream(ctx context.Context, path string, payload any, onData func(jsonLine string) error) (resultErr error) {
+	id := diagnosticID()
+	defer func() {
+		if resultErr != nil && ctx.Err() == nil {
+			resultErr = fmt.Errorf("%w (request %s)", resultErr, id)
+			clientFailure("stream.failed", id)
+		}
+	}()
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -94,6 +155,7 @@ func fetchSSEStream(ctx context.Context, path string, payload any, onData func(j
 	opts.Set("method", "POST")
 	headers := js.Global().Get("Object").New()
 	headers.Set("Content-Type", "application/json")
+	headers.Set("X-Request-ID", id)
 	opts.Set("headers", headers)
 	opts.Set("body", string(rawBody))
 	opts.Set("signal", abortCtrl.Get("signal"))
@@ -233,6 +295,7 @@ func localStorageGet(key string) string {
 func localStorageSet(key, val string) (ok bool) {
 	defer func() {
 		if recover() != nil {
+			clientFailure("storage.failed", diagnosticID())
 			ok = false
 		}
 	}()
@@ -259,6 +322,104 @@ func applyDocumentPrefs(lang, dir, theme, motion string) {
 		root.Call("setAttribute", "data-motion", "reduce")
 	} else {
 		root.Call("removeAttribute", "data-motion")
+	}
+	broadcastAppletTheme()
+}
+
+// appletThemeTokens maps the page's design tokens to the --ink-* names the
+// applet host kit (internal/domain/applet_host.go) applies inside applets.
+var appletThemeTokens = map[string]string{
+	"bg": "--bg", "surface": "--surface", "surface2": "--surface-2", "surface3": "--surface-3",
+	"text": "--text", "text2": "--text-2", "text3": "--text-3", "line": "--line", "lineStrong": "--line-strong",
+	"accent": "--accent", "accentInk": "--accent-ink", "accentText": "--accent-text", "accentSoft": "--accent-soft",
+	"danger": "--danger", "font": "--font", "mono": "--mono",
+}
+
+// appletThemeMessage is the page's current look for applets.
+func appletThemeMessage() js.Value {
+	doc := js.Global().Get("document")
+	cs := js.Global().Call("getComputedStyle", doc.Get("documentElement"))
+	vars := js.Global().Get("Object").New()
+	for name, token := range appletThemeTokens {
+		if v := strings.TrimSpace(cs.Call("getPropertyValue", token).String()); v != "" {
+			vars.Set(name, v)
+		}
+	}
+	scheme := "dark"
+	if strings.Contains(strings.ToLower(cs.Get("colorScheme").String()), "light") &&
+		!strings.Contains(strings.ToLower(cs.Get("colorScheme").String()), "dark") {
+		scheme = "light"
+	}
+	msg := js.Global().Get("Object").New()
+	msg.Set("__inkling", true)
+	msg.Set("type", "theme")
+	msg.Set("scheme", scheme)
+	msg.Set("vars", vars)
+	return msg
+}
+
+func postAppletTheme(target js.Value) {
+	if target.Truthy() && target.Get("postMessage").Truthy() {
+		target.Call("postMessage", appletThemeMessage(), "*")
+	}
+}
+
+// broadcastAppletTheme restyles every open applet (theme switched).
+func broadcastAppletTheme() {
+	frames := js.Global().Get("document").Call("querySelectorAll", "iframe.applet-frame")
+	if frames.Length() == 0 {
+		return
+	}
+	msg := appletThemeMessage()
+	for i := 0; i < frames.Length(); i++ {
+		if w := frames.Index(i).Get("contentWindow"); w.Truthy() {
+			w.Call("postMessage", msg, "*")
+		}
+	}
+}
+
+const (
+	appletMinHeight = 48
+	appletMaxHeight = 2400
+)
+
+// sizeAppletFrame fits the frame whose window sent a size report to its
+// content. Reports only come from our own frames (matched by window), are
+// clamped, and a frame that keeps growing on every report (content sized to
+// the viewport, e.g. a canvas at innerHeight) is frozen instead of looping.
+func sizeAppletFrame(source, height js.Value) {
+	if !source.Truthy() || height.Type() != js.TypeNumber {
+		return
+	}
+	h := int(math.Ceil(height.Float()))
+	h = min(max(h, appletMinHeight), appletMaxHeight)
+	frames := js.Global().Get("document").Call("querySelectorAll", "iframe.applet-frame")
+	for i := 0; i < frames.Length(); i++ {
+		f := frames.Index(i)
+		if !f.Get("contentWindow").Equal(source) {
+			continue
+		}
+		ds := f.Get("dataset")
+		now := time.Now().UnixMilli()
+		cur := f.Get("offsetHeight").Int()
+		if h > cur+1 {
+			// Count growth within a 2 s window; past 12 the content is
+			// chasing its own viewport, so stop growing it.
+			since, _ := strconv.ParseInt(ds.Get("growSince").String(), 10, 64)
+			count, _ := strconv.Atoi(ds.Get("growCount").String())
+			if now-since > 2000 {
+				since, count = now, 0
+			}
+			count++
+			ds.Set("growSince", strconv.FormatInt(since, 10))
+			ds.Set("growCount", strconv.Itoa(count))
+			if count > 12 {
+				return
+			}
+		}
+		f.Get("style").Set("height", strconv.Itoa(h)+"px")
+		f.Call("setAttribute", "data-sized", "1")
+		return
 	}
 }
 
@@ -298,6 +459,51 @@ func scrollMetrics(el js.Value) (top, gap float64) {
 	return top, el.Get("scrollHeight").Float() - top - el.Get("clientHeight").Float()
 }
 
+// watchReaderScroll calls onAway when the reader starts moving the container
+// with the given id away from its end: wheel up, a touch drag, or PageUp/↑/Home
+// inside it. Input arrives before the (animated) scroll it causes, so this
+// beats the next commit's pin-to-end. The returned func detaches it.
+func watchReaderScroll(id string, onAway func()) func() {
+	doc := js.Global().Get("document")
+	inside := func(ev js.Value) bool {
+		t := ev.Get("target")
+		return t.Truthy() && t.Get("closest").Truthy() && t.Call("closest", "#"+id).Truthy()
+	}
+	wheel := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && inside(args[0]) && args[0].Get("deltaY").Float() < 0 {
+			onAway()
+		}
+		return nil
+	})
+	touch := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && inside(args[0]) {
+			onAway()
+		}
+		return nil
+	})
+	key := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && inside(args[0]) {
+			switch args[0].Get("key").String() {
+			case "PageUp", "ArrowUp", "Home":
+				onAway()
+			}
+		}
+		return nil
+	})
+	passive := map[string]any{"capture": true, "passive": true}
+	doc.Call("addEventListener", "wheel", wheel, passive)
+	doc.Call("addEventListener", "touchmove", touch, passive)
+	doc.Call("addEventListener", "keydown", key, true)
+	return func() {
+		doc.Call("removeEventListener", "wheel", wheel, passive)
+		doc.Call("removeEventListener", "touchmove", touch, passive)
+		doc.Call("removeEventListener", "keydown", key, true)
+		wheel.Release()
+		touch.Release()
+		key.Release()
+	}
+}
+
 // followToEnd scrolls a container to its end unless the reader scrolled it up
 // since lastTop (their scroll event may not have been delivered yet). It
 // returns the resulting offset and whether it followed.
@@ -306,10 +512,17 @@ func followToEnd(id string, lastTop float64) (top float64, followed bool) {
 	if el.IsNull() || el.IsUndefined() {
 		return lastTop, true
 	}
-	if top, gap := scrollMetrics(el); gap > 48 && top < lastTop-2 {
+	top, gap := scrollMetrics(el)
+	if gap == 0 {
+		return top, true
+	}
+	if gap > 48 && top < lastTop-2 {
 		return top, false
 	}
-	el.Set("scrollTop", el.Get("scrollHeight"))
+	// Instant, not the container's CSS smooth scrolling: a smooth jump reads
+	// back its starting offset, and the next commit would then mistake the
+	// animation (or the reader's own scroll) for the wrong direction.
+	el.Call("scrollTo", map[string]any{"top": el.Get("scrollHeight"), "behavior": "instant"})
 	return el.Get("scrollTop").Float(), true
 }
 
@@ -597,6 +810,91 @@ func playWakeChime(kind string) {
 		ng.Call("connect", gain)
 		osc.Call("start", now+n.start)
 		osc.Call("stop", now+n.start+n.dur+0.02)
+	}
+}
+
+// installAppletBridge listens for structured postMessage requests emitted by
+// sandboxed inline applets (<iframe sandbox="allow-scripts">), handling
+// window.inklingNotify(title, message) and window.inklingAction(name, payload)
+// without ever relaxing iframe sandbox isolation.
+func installAppletBridge(
+	onNotify func(title, message string),
+	runAction func(action string, payload map[string]any) (map[string]any, error),
+) func() {
+	cb := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) == 0 {
+			return nil
+		}
+		ev := args[0]
+		data := ev.Get("data")
+		if data.Type() != js.TypeObject || data.IsNull() || !data.Get("__inkling").Truthy() {
+			return nil
+		}
+		msgType := data.Get("type").String()
+		switch msgType {
+		case "hello":
+			// A freshly loaded applet asks for the page's look.
+			postAppletTheme(ev.Get("source"))
+		case "size":
+			sizeAppletFrame(ev.Get("source"), data.Get("height"))
+		case "notify":
+			title := data.Get("title").String()
+			message := data.Get("message").String()
+			playWakeChime("send")
+			browserNotify(title, message)
+			if onNotify != nil {
+				onNotify(title, message)
+			}
+		case "action":
+			reqID := data.Get("reqId").String()
+			actionName := strings.TrimSpace(data.Get("action").String())
+			source := ev.Get("source")
+			payload := map[string]any{}
+			if rawP := data.Get("payload"); rawP.Truthy() && rawP.Type() == js.TypeObject {
+				if rawJSON := js.Global().Get("JSON").Call("stringify", rawP); rawJSON.Type() == js.TypeString {
+					_ = json.Unmarshal([]byte(rawJSON.String()), &payload)
+				}
+			}
+			go func() {
+				reply := map[string]any{
+					"__inkling": true,
+					"type":      "action_result",
+					"reqId":     reqID,
+				}
+				if actionName == "" || runAction == nil {
+					reply["ok"] = false
+					reply["error"] = "No action handler configured."
+				} else {
+					res, err := runAction(actionName, payload)
+					if err != nil {
+						reply["ok"] = false
+						reply["error"] = err.Error()
+					} else {
+						okVal := true
+						if b, has := res["ok"].(bool); has {
+							okVal = b
+						}
+						reply["ok"] = okVal
+						reply["result"] = res
+						if errStr, has := res["error"].(string); has && errStr != "" {
+							reply["error"] = errStr
+						}
+					}
+				}
+				if source.Truthy() {
+					if rawReply, err := json.Marshal(reply); err == nil {
+						jsReply := js.Global().Get("JSON").Call("parse", string(rawReply))
+						source.Call("postMessage", jsReply, "*")
+					}
+				}
+			}()
+		}
+		return nil
+	})
+	js.Global().Get("window").Call("addEventListener", "message", cb)
+	return func() {
+		js.Global().Get("window").Call("removeEventListener", "message", cb)
+		cb.Release()
 	}
 }
 

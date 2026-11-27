@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .diagnostics import record
+
 
 PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "inkling-studio", "version": "1.0.0"}
@@ -416,6 +418,8 @@ class McpManager:
                 "state": "connected", "error": None, "raw_tools": raw_tools,
             }
         except Exception as exc:
+            record("ERROR", "mcp", "connection.failed", "Could not initialize a configured MCP connection.",
+                   error=exc, hint="Check the configured transport, endpoint or stdio command.")
             await conn.close()
             return cfg.name, None, {
                 "name": cfg.name, "transport": cfg.transport, "enabled": True,
@@ -455,7 +459,11 @@ class McpManager:
         conn = self._connections.get(server_name)
         if conn is None:
             raise ValueError(f"MCP server '{server_name}' is not connected.")
-        return await conn.call_tool(orig_name, arguments)
+        result = await conn.call_tool(orig_name, arguments)
+        if isinstance(result, dict) and result.get("isError"):
+            record("ERROR", "mcp", "upstream_tool.failed", "The remote MCP server reported a tool failure.",
+                   hint="Check the remote server diagnostics and the tool argument schema.")
+        return result
 
     async def _close_all_unlocked(self):
         conns = list(self._connections.values())

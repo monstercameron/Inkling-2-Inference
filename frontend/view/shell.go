@@ -36,6 +36,10 @@ func Root(p RootProps) ui.Node {
 
 // Shell lays out the application landmarks. It owns no handlers itself; every
 // interactive region is a child component, so its hook order never changes.
+// Regions are keyed: optional siblings (the drawer scrim, the error banner)
+// come and go before them, and positional matching would otherwise rebuild
+// the workspace, and with it the transcript, losing its scroll position, open
+// applets and expanded reasoning.
 func Shell(p ShellProps) ui.Node {
 	tr := UseTr()
 	return Div(
@@ -48,32 +52,36 @@ func Shell(p ShellProps) ui.Node {
 		A(ClassStr("skip-link"), Href("#"+ComposerInputID), tr.T("a11y.skipToComposer")),
 		A(ClassStr("skip-link"), Href("#"+MainID), tr.T("a11y.skipToMain")),
 		p.Announcer,
-		ui.CreateElement(Sidebar, p.Sidebar),
-		If(p.Sidebar.Open, ui.CreateElement(scrim, scrimProps{OnClose: p.Sidebar.OnClose})),
-		Div(
+		WithKey(ui.CreateElement(Sidebar, p.Sidebar), "sidebar"),
+		If(p.Sidebar.Open, WithKey(ui.CreateElement(scrim, scrimProps{OnClose: p.Sidebar.OnClose}), "sidebar-scrim")),
+		WithKey(Div(
 			ClassStr("workspace"),
-			ui.CreateElement(TopBar, p.Header),
-			If(!p.Error.IsZero(), ui.CreateElement(ErrorBanner, ErrorBannerProps{
-				Message: p.Error, ActionKey: p.ErrorActionKey, OnAction: p.OnErrorAction, OnClose: p.OnDismissError,
-			})),
-			Div(
+			WithKey(ui.CreateElement(TopBar, p.Header), "topbar"),
+			ui.If(!p.Error.IsZero(), func() ui.Node {
+				return WithKey(ui.CreateElement(ErrorBanner, ErrorBannerProps{
+					Message: p.Error, ActionKey: p.ErrorActionKey, OnAction: p.OnErrorAction, OnClose: p.OnDismissError,
+				}), "error-banner")
+			}),
+			WithKey(Div(
 				ClassStr("workspace-body"),
 				Main(ID(MainID), ClassStr("main"), TabIndex(-1), AriaLabel(tr.T("a11y.mainRegion")),
 					IfElse(p.View == "deck",
 						ui.CreateElement(Deck, p.Deck),
 						Div(ClassStr("chat-layout"),
-							ui.CreateElement(Chat, p.Chat),
-							ui.CreateElement(Composer, p.Composer),
+							// Both keyed: the transcript's key changes per thread, and an
+							// unkeyed sibling let the new transcript land after the composer.
+							WithKey(ui.CreateElement(Chat, p.Chat), "chat-"+p.Chat.ThreadID),
+							WithKey(ui.CreateElement(Composer, p.Composer), "composer"),
 						),
 					),
 				),
 				// The scrim only shows (CSS) where the panel overlays the chat.
 				If(p.Browser.Open, ui.CreateElement(scrim, scrimProps{Class: "browser-scrim", OnClose: p.Browser.OnClose})),
-				If(p.Browser.Open, ui.CreateElement(BrowserPanel, p.Browser)),
-			),
-		),
-		ui.CreateElement(SettingsDialog, p.Settings),
-		ui.CreateElement(Toasts, ToastsProps{Items: p.Toasts, OnClose: p.OnDismissToast}),
+				ui.If(p.Browser.Open, func() ui.Node { return ui.CreateElement(BrowserPanel, p.Browser) }),
+			), "workspace-body"),
+		), "workspace"),
+		WithKey(ui.CreateElement(SettingsDialog, p.Settings), "settings"),
+		WithKey(ui.CreateElement(Toasts, ToastsProps{Items: p.Toasts, OnClose: p.OnDismissToast}), "toasts"),
 	)
 }
 

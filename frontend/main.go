@@ -1,4 +1,4 @@
-//go:build js && wasm
+//go:build js && wasm && !inkling_mobile
 
 // Inkling Studio — GoWebComponents v8 (Go + WebAssembly) desktop & web client.
 //
@@ -9,8 +9,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"syscall/js"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/monstercameron/GoWebComponents/v8/i18n"
 	"github.com/monstercameron/GoWebComponents/v8/ui"
 
+	"inkling-studio/frontend/internal/draft"
 	"inkling-studio/frontend/view"
 	"inkling-studio/internal/domain"
 	"inkling-studio/internal/l10n"
@@ -25,6 +29,7 @@ import (
 
 const (
 	storageThreadsKey   = "inkling-studio-gwc-threads-v1"
+	storageScrollKey    = "inkling-studio-scroll-v1"
 	storageAutoSpeakKey = "inkling-studio-auto-speak"
 	storageDialogKey    = "inkling-studio-dialog-mode"
 	storageLocaleKey    = "inkling-studio-locale"
@@ -102,8 +107,8 @@ func App() ui.Node {
 		PersistenceKey:   storageLocaleKey,
 		DetectBrowser:    true,
 	})
-	theme := ui.UseState(storedChoice(storageThemeKey, "system", "system", "dark", "light"))
-	motion := ui.UseState(storedChoice(storageMotionKey, "system", "system", "reduce"))
+	theme := useInitialState(func() string { return storedChoice(storageThemeKey, "system", "system", "dark", "light") })
+	motion := useInitialState(func() string { return storedChoice(storageMotionKey, "system", "system", "reduce") })
 	narrow := ui.UseMediaQuery(narrowQuery)
 	announcer := ui.UseAnnouncer()
 
@@ -117,9 +122,9 @@ func App() ui.Node {
 	}
 
 	// ---- Workspace state -------------------------------------------------
-	threads := ui.UseState(loadInitialThreads())
+	threads := useThreadList(loadInitialThreads)
 	currentThreadID := ui.UseState(threads.Get()[0].ID)
-	sidebarOpen := ui.UseState(!matchesMedia(narrowQuery))
+	sidebarOpen := useInitialState(func() bool { return !matchesMedia(narrowQuery) })
 	sidebarOpenedAt := ui.UseRef(time.Time{})
 	archivedOpen := ui.UseState(false)
 	threadFilter := ui.UseState("")
@@ -133,29 +138,38 @@ func App() ui.Node {
 	browserOpenedAt := ui.UseRef(time.Time{})
 	// chatStick: the transcript follows new content until the reader scrolls
 	// up, and resumes once they return to the end (see the scroll listener).
-	chatStick := ui.UseRef(true)
+	// scrollAnchors: where the reader was in each thread (persisted), so a
+	// thread reopens where it was left instead of at the top or the end.
+	scrollAnchors := useScrollAnchors(storageScrollKey)
+	anchorSave := ui.UseRef((*time.Timer)(nil))
+	chatStick := ui.UseRef(!scrollAnchors.Get()[currentThreadID.Get()].Restores())
 	chatTop := ui.UseRef(0.0)
 	// drafts holds each thread's unsent composer text and attachments while
 	// another thread is open, so nothing leaks into the wrong conversation.
 	drafts := ui.UseRef(map[string]composerDraft{})
+	syncRev := ui.UseRef(int64(0))
+	syncInFlight := ui.UseRef(false)
+	pendingDeletes := ui.UseRef(map[string]bool{})
 	rtInfo := ui.UseState(domain.RuntimeInfo{Mode: "web", BackendURL: "http://127.0.0.1:8297", MCPURL: "http://127.0.0.1:8297/mcp"})
 	busy := ui.UseState(view.Txt{})
 	errMsg := ui.UseState(view.Txt{})
 	toasts := ui.UseState([]view.ToastVM(nil))
 
-	promptText := ui.UseState("")
+	promptText := draft.UsePrompt(func(text string) bool { return strings.TrimSpace(text) != "" })
 	promptHistory := ui.UseState([]string(nil))
-	historyIdx := ui.UseState(-1)
-	historyDraft := ui.UseState("")
+	historyIdx := ui.UseRef(-1)
+	historyDraft := ui.UseRef("")
 	attachments := ui.UseState([]domain.Attachment(nil))
-	composerOpts := ui.UseState(domain.ComposerOptions{
-		ReasoningEffort: "low",
-		SearchEnabled:   true,
-		FSEnabled:       true,
-		AppsEnabled:     true,
-		MCPEnabled:      true,
-		AutoSpeak:       localStorageGet(storageAutoSpeakKey) == "1",
-		DialogMode:      localStorageGet(storageDialogKey) == "1",
+	composerOpts := useInitialState(func() domain.ComposerOptions {
+		return domain.ComposerOptions{
+			ReasoningEffort: "low",
+			SearchEnabled:   true,
+			FSEnabled:       true,
+			AppsEnabled:     true,
+			MCPEnabled:      true,
+			AutoSpeak:       localStorageGet(storageAutoSpeakKey) == "1",
+			DialogMode:      localStorageGet(storageDialogKey) == "1",
+		}
 	})
 	voiceUI := ui.UseState(VoiceUIState{Phase: "idle", WakeMode: "off"})
 
@@ -245,14 +259,65 @@ func App() ui.Node {
 		top, _ := followToEnd(view.ChatScrollID, 0)
 		chatTop.Set(top)
 	}
+	pushThread := func(t domain.Thread) {
+		if t.ID == "" || len(t.Messages) == 0 {
+			return
+		}
+		delete(pendingDeletes.Get(), t.ID)
+		go func() {
+			var res domain.ThreadUpsertResponse
+			if err := httpJSON(http.MethodPut, "/api/threads/"+url.PathEscape(t.ID), t, &res); err == nil {
+				if res.Rev > syncRev.Get() {
+					syncRev.Set(res.Rev)
+				}
+			}
+		}()
+	}
+	pushDeleteThread := func(id string) {
+		if id == "" {
+			return
+		}
+		pendingDeletes.Get()[id] = true
+		go func() {
+			var res domain.ThreadDeleteResponse
+			if err := httpJSON(http.MethodDelete, "/api/threads/"+url.PathEscape(id), nil, &res); err == nil {
+				delete(pendingDeletes.Get(), id)
+				if res.Rev > syncRev.Get() {
+					syncRev.Set(res.Rev)
+				}
+			}
+		}()
+	}
 	upsertThread := func(updated domain.Thread) {
 		saveThreads(replaceThread(updated))
+		pushThread(updated)
 		followScroll()
 	}
 	// In-memory update while tokens stream; persisted on the final update.
 	upsertThreadLive := func(updated domain.Thread) {
 		threads.Set(replaceThread(updated))
 		followScroll()
+	}
+	saveAnchors := func() {
+		live := map[string]bool{}
+		for _, t := range threads.Get() {
+			live[t.ID] = true
+		}
+		localStorageSet(storageScrollKey, domain.EncodeScrollAnchors(scrollAnchors.Get(), func(id string) bool { return live[id] }))
+	}
+	// noteAnchor records the reader's position; storage writes are debounced
+	// because scroll events arrive every frame.
+	noteAnchor := func(threadID string, a domain.ScrollAnchor) {
+		if threadID == "" || scrollAnchors.Get()[threadID] == a {
+			return
+		}
+		scrollAnchors.Get()[threadID] = a
+		if anchorSave.Get() == nil {
+			anchorSave.Set(time.AfterFunc(400*time.Millisecond, func() {
+				anchorSave.Set(nil)
+				saveAnchors()
+			}))
+		}
 	}
 	findThread := func(id string) (domain.Thread, bool) {
 		for _, t := range threads.Get() {
@@ -271,7 +336,11 @@ func App() ui.Node {
 		}
 		t.Messages = append([]domain.ChatMessage(nil), t.Messages...)
 		fn(&t)
+		if now := time.Now().UnixMilli(); now > t.UpdatedAt {
+			t.UpdatedAt = now
+		}
 		saveThreads(replaceThread(t))
+		pushThread(t)
 	}
 	findCurrentThread := func() domain.Thread {
 		if t, ok := findThread(currentThreadID.Get()); ok {
@@ -315,7 +384,78 @@ func App() ui.Node {
 		attachments.Set(next.Attachments)
 		historyIdx.Set(-1)
 		currentThreadID.Set(id)
-		chatStick.Set(true)
+		chatStick.Set(!scrollAnchors.Get()[id].Restores())
+	}
+
+	applySyncedThreads := func(res domain.ThreadSyncResponse) {
+		if res.Rev > syncRev.Get() {
+			syncRev.Set(res.Rev)
+		}
+		if !res.Changed {
+			return
+		}
+		cur := threads.Get()
+		merged := domain.MergeSyncedThreads(cur, res.Threads, res.DeletedIDs, sharedRunner.RunningIDs(), true)
+		if len(merged) == 0 {
+			merged = []domain.Thread{newEmptyThread()}
+		}
+		if !domain.ThreadsEqual(cur, merged) {
+			saveThreads(merged)
+			curID := currentThreadID.Get()
+			found := false
+			for _, t := range merged {
+				if t.ID == curID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				openThread(merged[0].ID)
+			}
+		}
+	}
+	syncThreadsFull := func() {
+		if syncInFlight.Get() {
+			return
+		}
+		syncInFlight.Set(true)
+		var delIDs []string
+		for id := range pendingDeletes.Get() {
+			delIDs = append(delIDs, id)
+		}
+		req := domain.ThreadSyncRequest{
+			Threads:    domain.NonEmptyThreads(threads.Get()),
+			DeletedIDs: delIDs,
+			SinceRev:   syncRev.Get(),
+		}
+		go func() {
+			defer syncInFlight.Set(false)
+			var res domain.ThreadSyncResponse
+			if err := httpJSON(http.MethodPost, "/api/threads/sync", req, &res); err == nil {
+				for _, id := range delIDs {
+					delete(pendingDeletes.Get(), id)
+				}
+				applySyncedThreads(res)
+			}
+		}()
+	}
+	pollThreadSync := func() {
+		if syncInFlight.Get() {
+			return
+		}
+		if syncRev.Get() == 0 || len(pendingDeletes.Get()) > 0 {
+			syncThreadsFull()
+			return
+		}
+		syncInFlight.Set(true)
+		rev := syncRev.Get()
+		go func() {
+			defer syncInFlight.Set(false)
+			var res domain.ThreadSyncResponse
+			if err := httpJSON(http.MethodGet, "/api/threads?since_rev="+strconv.FormatInt(rev, 10), nil, &res); err == nil {
+				applySyncedThreads(res)
+			}
+		}()
 	}
 
 	loadMemories := func() {
@@ -468,7 +608,9 @@ func App() ui.Node {
 		if t, ok := findThread(id); ok {
 			announcer.Polite(tx("announce.threadSelected", view.Args{"title": displayTitle(t)}))
 		}
-		time.AfterFunc(30*time.Millisecond, func() { scrollElementToBottom(view.ChatScrollID) })
+		// No delayed scroll-to-bottom here: openThread set chatStick, and the
+		// post-commit pin follows the new thread's end. A timer could fire
+		// before the switch renders and scroll (and re-save) the old thread.
 	}
 	newThread := func() {
 		t := newEmptyThread()
@@ -502,6 +644,9 @@ func App() ui.Node {
 			kept = []domain.Thread{newEmptyThread()}
 		}
 		saveThreads(kept)
+		if len(removed.Messages) > 0 {
+			pushDeleteThread(id)
+		}
 		if currentThreadID.Get() == id {
 			openThread(kept[0].ID) // the deleted thread's draft comes back with Undo
 		}
@@ -514,8 +659,12 @@ func App() ui.Node {
 				if pos > len(now) {
 					pos = len(now)
 				}
+				if ts := time.Now().UnixMilli(); ts > removed.UpdatedAt {
+					removed.UpdatedAt = ts
+				}
 				restored := append(append(append([]domain.Thread(nil), now[:pos]...), removed), now[pos:]...)
 				saveThreads(restored)
+				pushThread(removed)
 				openThread(removed.ID)
 			},
 		})
@@ -526,7 +675,9 @@ func App() ui.Node {
 			return
 		}
 		t.Archived = archived
+		t.UpdatedAt = time.Now().UnixMilli()
 		saveThreads(replaceThread(t))
+		pushThread(t)
 		if archived {
 			pushToast(view.ToastVM{
 				Tone: "success", Title: view.Msg("toast.threadArchived"),
@@ -534,7 +685,9 @@ func App() ui.Node {
 				OnAction: func() {
 					if u, ok := findThread(id); ok {
 						u.Archived = false
+						u.UpdatedAt = time.Now().UnixMilli()
 						saveThreads(replaceThread(u))
+						pushThread(u)
 					}
 				},
 			})
@@ -577,7 +730,7 @@ func App() ui.Node {
 	sharedVoice.onUIChange = func(next VoiceUIState) { voiceUI.Set(next) }
 	sharedVoice.onPromptSet = func(txt string) { setPrompt(txt) }
 	sharedVoice.onNotify = func(title, msg view.Txt) { pushToast(view.ToastVM{Title: title, Message: msg}) }
-	sharedVoice.onError = setError
+	sharedVoice.onError = func(msg view.Txt) { clientFailure("voice.failed", diagnosticID()); setError(msg) }
 	sharedVoice.onCutOff = func() { sharedRunner.Abort(findCurrentThread().ID) }
 	sharedVoice.onSubmit = func(txt string, cutOff bool) { submitPrompt(txt, cutOff) }
 	sharedVoice.getProfile = func() domain.VoiceProfile {
@@ -614,6 +767,7 @@ func App() ui.Node {
 		hideBootScreen()
 		refreshStatus()
 		loadMemories()
+		syncThreadsFull()
 		go func() {
 			var info domain.RuntimeInfo
 			if err := httpJSON(http.MethodGet, "/_gwc/runtime", nil, &info); err == nil && info.Mode != "" {
@@ -682,6 +836,17 @@ func App() ui.Node {
 			return nil
 		})
 		js.Global().Get("document").Call("addEventListener", "scroll", chatScrollCb, true)
+		stopReaderWatch := watchReaderScroll(view.ChatScrollID, func() { chatStick.Set(false) })
+		stopAppletBridge := installAppletBridge(
+			func(title, msg string) {
+				pushToast(view.ToastVM{Title: view.RawText(title), Message: view.RawText(msg)})
+			},
+			func(action string, payload map[string]any) (map[string]any, error) {
+				var res map[string]any
+				err := httpJSON(http.MethodPost, "/api/applets/actions/"+url.PathEscape(action)+"/run", map[string]any{"payload": payload}, &res)
+				return res, err
+			},
+		)
 
 		// Window close: flush threads (a streaming reply may not have been
 		// persisted yet) and release the mic, wake socket and speech. Hidden
@@ -689,6 +854,7 @@ func App() ui.Node {
 		// from the desktop tray.
 		pageHideCb := js.FuncOf(func(this js.Value, args []js.Value) any {
 			persist(threads.Get())
+			saveAnchors()
 			sharedVoice.StopSpeech()
 			sharedVoice.CancelDictation(false)
 			sharedVoice.StopWakeListening()
@@ -697,6 +863,9 @@ func App() ui.Node {
 		visibilityCb := js.FuncOf(func(this js.Value, args []js.Value) any {
 			if js.Global().Get("document").Get("visibilityState").String() == "hidden" {
 				persist(threads.Get())
+				saveAnchors()
+			} else {
+				pollThreadSync()
 			}
 			return nil
 		})
@@ -716,6 +885,7 @@ func App() ui.Node {
 					if err := httpJSON(http.MethodGet, "/api/status", nil, &next); err == nil {
 						applyStatus(next)
 					}
+					pollThreadSync()
 				}
 			}
 		}()
@@ -724,6 +894,8 @@ func App() ui.Node {
 			js.Global().Get("document").Call("removeEventListener", "keydown", escCb)
 			js.Global().Get("document").Call("removeEventListener", "paste", pasteCb)
 			js.Global().Get("document").Call("removeEventListener", "scroll", chatScrollCb, true)
+			stopReaderWatch()
+			stopAppletBridge()
 			js.Global().Call("removeEventListener", "pagehide", pageHideCb)
 			js.Global().Get("document").Call("removeEventListener", "visibilitychange", visibilityCb)
 			escCb.Release()
@@ -783,8 +955,9 @@ func App() ui.Node {
 	vui := voiceUI.Get()
 	activeThread := findCurrentThread()
 	running := sharedRunner.IsRunning(activeThread.ID)
+	turns := threads.useTurns(activeThread, activeView.Get() != "deck", running)
 	title := displayTitle(activeThread)
-	setDocumentTitle(tx("app.docTitle", view.Args{"title": title}))
+	setDocumentTitle(ui.UseMemo(func() string { return tx("app.docTitle", view.Args{"title": title}) }, title, locale.Get()))
 
 	// Announce completion of a reply (not every streamed token).
 	wasRunning := ui.UseRef(false)
@@ -928,7 +1101,7 @@ func App() ui.Node {
 		}
 		a, _ := json.Marshal(settingsDraft.Get())
 		b, _ := json.Marshal(*st.Settings)
-		return string(a) != string(b) || strings.TrimSpace(mcpText.Get()) != strings.TrimSpace(formatMCPJSON(st.Settings.McpServers))
+		return !bytes.Equal(a, b) || strings.TrimSpace(mcpText.Get()) != strings.TrimSpace(formatMCPJSON(st.Settings.McpServers))
 	}
 
 	dirty := settingsOpen.Get() && settingsDirty()
@@ -986,7 +1159,9 @@ func App() ui.Node {
 				if t, ok := findThread(id); ok {
 					if name := domain.SanitizeTitle(renameText.Get()); strings.TrimSpace(name) != "" {
 						t.Title, t.TitleCustom = name, true
+						t.UpdatedAt = time.Now().UnixMilli()
 						saveThreads(replaceThread(t))
+						pushThread(t)
 					}
 				}
 				renamingID.Set("")
@@ -1013,7 +1188,9 @@ func App() ui.Node {
 			},
 		},
 		Chat: view.ChatProps{
-			Turns: domain.GroupMessagesForRender(activeThread.Messages), Running: running, Model: model, Voice: voiceVM,
+			ThreadID: activeThread.ID, Anchor: scrollAnchors.Get()[activeThread.ID],
+			OnAnchor: func(a domain.ScrollAnchor) { noteAnchor(activeThread.ID, a) },
+			Turns:    turns, Running: running, Model: model, Voice: voiceVM,
 			TTSAvailable: st.Voice.TTS.Available, Greeting: greetingForHour(time.Now().Hour()),
 			OnQuickStart: func(prompt string) {
 				setPrompt(prompt)
@@ -1033,6 +1210,7 @@ func App() ui.Node {
 				t := findCurrentThread()
 				if trimmed, ok := domain.TrimMessagesForRetry(t.Messages, id); ok {
 					t.Messages = trimmed
+					t.UpdatedAt = time.Now().UnixMilli()
 					upsertThread(t)
 					startTurn(t)
 				}
@@ -1040,6 +1218,7 @@ func App() ui.Node {
 			OnFork: func(id string) {
 				if forked, ok := domain.ForkThreadAt(findCurrentThread(), id, makeID("thread"), time.Now().UnixMilli()); ok {
 					saveThreads(append([]domain.Thread{forked}, threads.Get()...))
+					pushThread(forked)
 					openThread(forked.ID)
 				}
 			},
@@ -1333,7 +1512,7 @@ func App() ui.Node {
 	}
 
 	return ui.Fragment(
-		ui.CreateElement(view.Root, view.RootProps{Locale: locale, Shell: shell}),
+		draft.Provide(promptText, ui.CreateElement(view.Root, view.RootProps{Locale: locale, Shell: shell})),
 		filePicker(func(incoming []domain.Attachment) {
 			merged, dropped := domain.MergeAttachments(attachments.Get(), incoming)
 			attachments.Set(merged)

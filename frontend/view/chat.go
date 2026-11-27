@@ -2,6 +2,7 @@ package view
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,33 +12,238 @@ import (
 	"inkling-studio/internal/domain"
 )
 
-// Chat renders the transcript region or the welcome state.
+// Chat renders the transcript region or the welcome state. Both are the one
+// transcript component with the same root <section>, so the first message
+// patches it in place: swapping roots made GWC re-insert the new one after
+// the composer, putting the composer above the conversation.
 func Chat(p ChatProps) ui.Node {
+	return ui.CreateElement(transcript, p)
+}
+
+// transcriptOverscan is how far beyond the viewport turns stay rendered.
+func transcriptOverscan(viewport float64) float64 { return max(600, 1.5*viewport) }
+
+// Geometry belongs to one mounted transcript. Streaming changes message
+// content far more often than it changes row identity or measured pitch.
+type turnLayout struct {
+	ids     []string
+	index   map[string]int
+	heights map[string]float64
+	pitches []float64
+}
+
+func (l *turnLayout) syncIDs(turns []domain.RenderTurn) {
+	if len(turns) == len(l.ids) {
+		same := true
+		for i := range turns {
+			if turns[i].Anchor.ID != l.ids[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	l.ids = make([]string, len(turns))
+	l.index = make(map[string]int, len(turns))
+	for i := range turns {
+		id := turns[i].Anchor.ID
+		l.ids[i], l.index[id] = id, i
+	}
+	l.pitches = nil
+}
+
+func (l *turnLayout) updateHeights(rows map[string]float64) {
+	for id, h := range rows {
+		if l.heights[id] != h {
+			l.heights[id] = h
+			l.pitches = nil
+		}
+	}
+}
+
+func (l *turnLayout) currentPitches() []float64 {
+	if l.pitches == nil {
+		l.pitches = domain.TurnPitches(l.ids, l.heights)
+	}
+	return l.pitches
+}
+
+// transcript renders the conversation. Long threads are windowed: only the
+// turns near the viewport exist in the DOM and padding stands in for the rest
+// (heights measured after each commit, estimated until then), so a thousand
+// turns cost about as much memory as a screenful. It also reports and
+// restores the reader's position (a turn plus an offset into it).
+func transcript(p ChatProps) ui.Node {
 	tr := UseTr()
-	if len(p.Turns) == 0 {
+	n := len(p.Turns)
+	virtual := n > domain.VirtualizeAfterTurns
+	layout := ui.UseRef[*turnLayout](nil)
+	if layout.Get() == nil {
+		layout.Set(&turnLayout{heights: make(map[string]float64)})
+	}
+	measured := layout.Get()
+	var pitches []float64
+	if virtual {
+		measured.syncIDs(p.Turns)
+		pitches = measured.currentPitches()
+	}
+
+	// reading: the reader is positioned mid-thread (their place is kept);
+	// otherwise they follow the end (the window always reaches the last turn
+	// and the app pins the scroll to it).
+	reading := ui.UseRef(p.Anchor.Restores())
+	viewport := ui.UseRef(900.0) // corrected by the first scroll event
+	overscan := transcriptOverscan(viewport.Get())
+	initial := ui.UseMemo(func() domain.TurnWindow {
+		if reading.Get() {
+			measured.syncIDs(p.Turns)
+			if k, ok := measured.index[p.Anchor.TurnID]; ok {
+				initialPitches := measured.currentPitches()
+				return domain.WindowForScroll(initialPitches, domain.TurnOffset(initialPitches, k)+p.Anchor.Offset, viewport.Get(), overscan)
+			}
+		}
+		return domain.TurnWindow{End: -1}
+	}, true)
+	win := ui.UseState(initial)
+	w := domain.TurnWindow{End: -1}
+	switch {
+	case !virtual:
+	case reading.Get():
+		w = win.Get().Resolve(pitches)
+	default:
+		w = domain.WindowForScroll(pitches, domain.TurnOffset(pitches, n)-viewport.Get(), viewport.Get(), overscan)
+	}
+	start, end := w.Span(n)
+
+	// Keep the reader's place when our own layout moves. Changing the window
+	// or the padding (estimates replaced by measurements) shifts everything
+	// below it, and the browser's scroll anchoring does not cover padding. So
+	// read the turn at the top right before such a commit and put it back
+	// after. Read here, synchronously before the commit, so a touch fling in
+	// progress is not dragged back. The first commit restores the saved
+	// position the same way.
+	opening := ui.UseRef(pick(p.Anchor.Restores(), p.Anchor, domain.ScrollAnchor{}))
+	pending := ui.UseRef(domain.ScrollAnchor{})
+	pendingTop := ui.UseRef(0.0)
+	committed := ui.UseRef(domain.TurnWindow{Start: -1})
+	capture := domain.ScrollAnchor{}
+	if c := committed.Get(); virtual && reading.Get() && c.Start >= 0 && (c.Start != start || c.PadTop != w.PadTop) {
+		capture = domTopRow(ChatScrollID)
+		top, _ := domScrollInfo(ChatScrollID)
+		pendingTop.Set(top)
+	}
+	pending.Set(capture) // only this render's capture may be applied after its commit
+
+	// lastPlace is the reader's position as of their latest scroll; layout
+	// that settles later (fonts, images, applets) must not move them off it.
+	lastPlace := ui.UseRef(p.Anchor)
+	lastTop := ui.UseRef(-1.0) // scroll offset when lastPlace was recorded
+	ui.UseEffect(func() func() {
+		return domOnContentResize(ChatScrollID, func() {
+			// Only correct layout shifts: if the offset moved since lastPlace
+			// was recorded, the reader is scrolling and their scroll wins.
+			if top, _ := domScrollInfo(ChatScrollID); lastTop.Get() >= 0 && (top-lastTop.Get() > 1 || lastTop.Get()-top > 1) {
+				return
+			}
+			if a := lastPlace.Get(); reading.Get() && a.Restores() {
+				domScrollToRow(ChatScrollID, a.TurnID, a.Offset)
+			} else if !reading.Get() {
+				domScrollToEnd(ChatScrollID)
+			}
+		})
+	}, true)
+
+	onScroll := func() {
+		a := domTopRow(ChatScrollID)
+		known := a.TurnID != "" || a.AtEnd // false: only padding is on screen
+		var top, vh float64
+		if virtual || known {
+			top, vh = domScrollInfo(ChatScrollID)
+		}
+		if known {
+			lastPlace.Set(a)
+			lastTop.Set(top)
+		}
+		wasReading := reading.Get()
+		reading.Set(!a.AtEnd)
+		if virtual {
+			if vh > 0 {
+				viewport.Set(vh)
+			}
+			vh = viewport.Get()
+			fresh := measured.currentPitches()
+			next := domain.TurnWindow{End: -1}
+			if !known {
+				// A long jump into the padding: window around the raw offset.
+				next = domain.WindowForScroll(fresh, top, vh, transcriptOverscan(vh))
+			} else if k, ok := measured.index[a.TurnID]; ok && a.Restores() {
+				// Position in turn terms (the turn at the top and how far into
+				// it), not the raw offset: the offset is relative to padding
+				// laid out from older estimates, the turn is not. So the new
+				// window always contains what is on screen.
+				next = domain.WindowForScroll(fresh, domain.TurnOffset(fresh, k)+a.Offset, vh, transcriptOverscan(vh))
+			}
+			if cur := win.Get(); next.Start != cur.Start || next.End != cur.End || wasReading != reading.Get() {
+				win.Set(next)
+			}
+		}
+		if p.OnAnchor != nil && known {
+			p.OnAnchor(a)
+		}
+	}
+	// One stable scroll listener per mount, always calling this render's handler.
+	scrollFn := ui.UseRef(onScroll)
+	scrollFn.Set(onScroll)
+	ui.UseEffect(func() func() {
+		return domOnScroll(ChatScrollID, func() { scrollFn.Get()() })
+	}, true)
+	// After every commit: learn the rendered turns' real heights, then put
+	// back the reader's place if this commit could have moved it.
+	ui.UseLayoutEffect(func() func() {
+		measured.updateHeights(domMeasureRows(ChatScrollID))
+		if a := opening.Get(); a.Restores() {
+			opening.Set(domain.ScrollAnchor{})
+			domScrollToRow(ChatScrollID, a.TurnID, a.Offset)
+		} else if a := pending.Get(); a.Restores() {
+			// Skip if the reader scrolled between this render and its commit:
+			// our padding change alone never moves the offset.
+			if top, _ := domScrollInfo(ChatScrollID); top-pendingTop.Get() <= 1 && pendingTop.Get()-top <= 1 {
+				domScrollToRow(ChatScrollID, a.TurnID, a.Offset)
+			}
+		} else if virtual && !reading.Get() {
+			// Following: the tail was just re-laid out; stay on the end (the
+			// app's own pin only runs when the whole app commits).
+			domScrollToEnd(ChatScrollID)
+		}
+		pending.Set(domain.ScrollAnchor{})
+		committed.Set(domain.TurnWindow{Start: start, End: end, PadTop: w.PadTop})
+		return nil
+	})
+
+	if n == 0 {
 		return Section(ID(ChatScrollID), ClassStr("chat-scroll"), AriaLabel(tr.T("chat.region")),
 			ui.CreateElement(EmptyState, p))
 	}
-	type row struct {
-		Turn   domain.RenderTurn
-		Index  int
-		IsLast bool
-	}
-	rows := make([]row, 0, len(p.Turns))
-	for i, t := range p.Turns {
-		rows = append(rows, row{Turn: t, Index: i, IsLast: i == len(p.Turns)-1})
+	listStyle := map[string]string{}
+	if virtual {
+		listStyle["padding-block-start"] = fmt.Sprintf("%.0fpx", w.PadTop)
+		listStyle["padding-block-end"] = fmt.Sprintf("%.0fpx", w.PadBottom)
 	}
 	return Section(
 		ID(ChatScrollID),
-		ClassStr("chat-scroll"),
+		ClassStr(ClassNames("chat-scroll", When(virtual, "is-virtual"))),
 		AriaLabel(tr.T("chat.region")),
 		AriaBusy(p.Running),
-		Ol(ClassStr("messages"), Role("list"),
-			MapKeyed(rows, func(r row) any { return r.Turn.Anchor.ID }, func(r row) ui.Node {
+		Ol(ClassStr("messages"), Role("list"), Style(listStyle),
+			MapKeyedIndexed(p.Turns[start:end], func(_ int, turn domain.RenderTurn) any { return turn.Anchor.ID }, func(offset int, turn domain.RenderTurn) ui.Node {
+				index := start + offset
 				return ui.CreateElement(MessageItem, MessageProps{
-					Turn:         r.Turn,
-					Index:        r.Index,
-					IsLast:       r.IsLast,
+					Turn:         turn,
+					Index:        index,
+					Total:        pick(virtual, n, 0),
+					IsLast:       index == n-1,
 					Running:      p.Running,
 					Model:        p.Model,
 					Voice:        p.Voice,
@@ -55,9 +261,9 @@ func Chat(p ChatProps) ui.Node {
 
 // Mascot renders Inkling with a state-driven animation.
 func Mascot(tr Loc, state, size string, decorative bool) ui.Node {
-	alt := tr.T("chat.mascotAlt")
-	if decorative {
-		alt = ""
+	alt := ""
+	if !decorative {
+		alt = tr.T("chat.mascotAlt")
 	}
 	return Div(
 		ClassStr(ClassNames("mascot", "mascot-"+size, "is-"+state)),
@@ -133,26 +339,30 @@ type modelCalloutProps struct {
 func ModelCallout(p modelCalloutProps) ui.Node {
 	tr := UseTr()
 	m := p.Model
-	return Switch(m.State,
-		Case(ModelUnloaded, Div(ClassStr("callout"),
+	switch m.State {
+	case ModelUnloaded:
+		return Div(ClassStr("callout"),
 			Span(ClassStr("callout-icon"), Icon("power")),
 			Div(ClassStr("callout-copy"), Strong(tr.T("model.asleepTitle")), P(tr.T("model.asleepBody"))),
 			ui.CreateElement(wakeButton, wakeButtonProps{OnClick: p.OnLoad}),
-		)),
-		Case(ModelLoading, Div(ClassStr("callout is-loading"),
+		)
+	case ModelLoading:
+		return Div(ClassStr("callout is-loading"),
 			Span(ClassStr("callout-icon"), Icon("spinner", "spin")),
 			Div(ClassStr("callout-copy"),
 				Strong(tr.T("model.wakingTitle")),
 				If(m.Stage != "", P(ClassStr("callout-stage"), m.Stage)),
 				LoadBar(tr, m),
 			),
-		)),
-		Case(ModelError, Div(ClassStr("callout is-error"), Role("alert"),
+		)
+	case ModelError:
+		return Div(ClassStr("callout is-error"), Role("alert"),
 			Span(ClassStr("callout-icon"), Icon("alert")),
 			Div(ClassStr("callout-copy"), Strong(tr.T("model.errorTitle")), If(m.Error != "", P(m.Error))),
 			ui.CreateElement(wakeButton, wakeButtonProps{Retry: true, OnClick: p.OnLoad}),
-		)),
-	)
+		)
+	}
+	return nil
 }
 
 // LoadBar is an accessible determinate/indeterminate progress bar.
@@ -177,6 +387,7 @@ func LoadBar(tr Loc, m ModelVM) ui.Node {
 type MessageProps struct {
 	Turn         domain.RenderTurn
 	Index        int
+	Total        int // set when the transcript is windowed (aria-setsize/posinset)
 	IsLast       bool
 	Running      bool
 	Model        ModelVM
@@ -205,53 +416,78 @@ func MessageItem(p MessageProps) ui.Node {
 	isAsst := m.Role == "assistant"
 	isReminder := !isAsst && m.Reminder != nil
 	streaming := isAsst && p.IsLast && p.Running
-	blocks := ui.UseMemoOf(domain.ParseMarkdown, m.Content)
+	markdown := ""
+	if isAsst {
+		markdown = m.Content
+	}
+	blocks := ui.UseMemoOf(domain.ParseMarkdown, markdown)
 	headingID := "msg-" + id + "-who"
 	speakingNow := isAsst && p.Voice.SpeakingMsgID == id
 
-	who := tr.T("chat.you")
+	whoKey := "chat.you"
 	if isAsst {
-		who = tr.T("chat.inkling")
+		whoKey = "chat.inkling"
 	} else if isReminder {
-		who = tr.T("chat.reminder")
+		whoKey = "chat.reminder"
 	}
 
-	images := If(len(m.Images) > 0, Ul(ClassStr("thumbs"), Role("list"), AriaLabel(tr.T("chat.attachments")),
-		Range(len(m.Images), func(i int) ui.Node {
-			return Li(ClassStr("thumb"), Img(Src(m.Images[i]), Alt(tr.T("chat.imageAlt", Args{"n": i + 1, "total": len(m.Images)})), Attr("loading", "lazy")))
-		})))
-	files := If(len(m.Anchor.DataNames) > 0, Ul(ClassStr("file-chips"), Role("list"), AriaLabel(tr.T("chat.attachments")),
-		Map(m.Anchor.DataNames, func(n string) ui.Node { return Li(ClassStr("file-chip"), Icon("file"), Span(n)) })))
-
-	reasoningSummary := tr.T("chat.thoughtFor", Args{"seconds": tr.Num(float64(m.ReasoningMs)/1000, 1)})
-	if streaming && m.Content == "" {
-		reasoningSummary = tr.T("chat.thinking")
+	var images, files, reasoning, toolRuns ui.Node
+	if len(m.Images) > 0 {
+		images = Ul(ClassStr("thumbs"), Role("list"), AriaLabel(tr.T("chat.attachments")),
+			Range(len(m.Images), func(i int) ui.Node {
+				return Li(ClassStr("thumb"), Img(Src(m.Images[i]), Alt(tr.T("chat.imageAlt", Args{"n": i + 1, "total": len(m.Images)})), Attr("loading", "lazy")))
+			}))
 	}
-	reasoning := If(isAsst && m.Reasoning != "", Details(ClassStr("reasoning"),
-		Summary(Icon("bulb"), Span(reasoningSummary), Icon("down", "chev")),
-		Pre(ClassStr("reasoning-text"), m.Reasoning),
-	))
+	if len(m.Anchor.DataNames) > 0 {
+		files = Ul(ClassStr("file-chips"), Role("list"), AriaLabel(tr.T("chat.attachments")),
+			Map(m.Anchor.DataNames, func(n string) ui.Node { return Li(ClassStr("file-chip"), Icon("file"), Span(n)) }))
+	}
 
-	toolRuns := If(len(m.ToolRuns) > 0, Ul(ClassStr("tool-runs"), Role("list"), AriaLabel(tr.T("chat.toolsUsed")),
-		Map(m.ToolRuns, func(r domain.ToolRunInfo) ui.Node {
-			icon := map[string]string{"running": "spinner", "error": "alert"}[r.State]
-			if icon == "" {
-				icon = "check"
-			}
-			label := r.Name
-			if r.Summary != "" {
-				label += " · " + r.Summary
-			}
-			return Li(ClassStr("tool-run state-"+r.State),
-				Icon(icon, When(r.State == "running", "spin")),
-				Span(ClassStr("sr-only"), tr.T("chat.toolState."+toolState(r.State))),
-				Span(label))
-		})))
+	if isAsst && m.Reasoning != "" {
+		var reasoningSummary string
+		if streaming && m.Content == "" {
+			reasoningSummary = tr.T("chat.thinking")
+		} else {
+			reasoningSummary = tr.T("chat.thoughtFor", Args{"seconds": tr.Num(float64(m.ReasoningMs)/1000, 1)})
+		}
+		reasoning = Details(ClassStr("reasoning"),
+			Summary(Icon("bulb"), Span(reasoningSummary), Icon("down", "chev")),
+			Pre(ClassStr("reasoning-text"), m.Reasoning),
+		)
+	}
 
-	var reminderBody ui.Node
-	if isReminder {
+	if len(m.ToolRuns) > 0 {
+		toolRuns = Ul(ClassStr("tool-runs"), Role("list"), AriaLabel(tr.T("chat.toolsUsed")),
+			// Repeats of the same call collapse into one entry with a count;
+			// failures read as a short card instead of a raw error pill.
+			Map(domain.GroupToolRuns(m.ToolRuns), func(g domain.ToolRunGroup) ui.Node {
+				r := g.Run
+				icon := map[string]string{"running": "spinner", "error": "alert"}[r.State]
+				if icon == "" {
+					icon = "check"
+				}
+				detail := domain.CleanToolSummary(r.Summary)
+				isCard := r.State == "error" && detail != ""
+				return Li(ClassStr(ClassNames("tool-run", "state-"+r.State, When(isCard, "is-card"))),
+					AttrIf(detail != "", "title", detail),
+					Icon(icon, ClassNames("tool-run-icon", When(r.State == "running", "spin"))),
+					Span(ClassStr("sr-only"), tr.T("chat.toolState."+toolState(r.State))),
+					Span(ClassStr("tool-run-text"),
+						Span(ClassStr("tool-run-name"), domain.HumanizeToolName(r.Name)),
+						If(detail != "", Span(ClassStr("tool-run-detail"), detail)),
+					),
+					If(g.Count > 1, Span(ClassStr("tool-run-count"),
+						Span(AriaHidden(true), "×"+tr.Int(g.Count)),
+						Span(ClassStr("sr-only"), tr.T("chat.toolRepeat", Args{"count": g.Count})))),
+				)
+			}))
+	}
+
+	var body ui.Node
+	switch {
+	case isReminder:
 		rem := m.Reminder
-		reminderBody = Div(ClassStr("user-text reminder-prompt"),
+		body = Div(ClassStr("user-text reminder-prompt"),
 			Div(ClassStr("reminder-head"),
 				Icon("bell"),
 				Span(ClassStr("reminder-badge"), tr.T("chat.reminderBadge")),
@@ -262,44 +498,51 @@ func MessageItem(p MessageProps) ui.Node {
 			If(strings.TrimSpace(rem.Context) != "",
 				Div(ClassStr("reminder-context"), rem.Context)),
 		)
+	case !isAsst:
+		body = Div(ClassStr("user-text"), m.Content)
+	case m.Content == "" && streaming && p.Model.State == ModelLoading:
+		body = Div(ClassStr("inline-load"), Span(tr.T("model.wakingTitle")), LoadBar(tr, p.Model))
+	case m.Content == "" && streaming:
+		body = Div(ClassStr("typing"), Role("status"), Span(ClassStr("sr-only"), tr.T("chat.typing")),
+			Span(ClassStr("dot")), Span(ClassStr("dot")), Span(ClassStr("dot")))
+	default:
+		body = RenderMarkdownLive(tr, blocks, m.Content, p.OnCopy, p.LoadPreset, streaming)
 	}
-
-	body := Cond(
-		Match(isReminder, reminderBody),
-		Match(!isAsst, Div(ClassStr("user-text"), m.Content)),
-		Match(m.Content == "" && streaming && p.Model.State == ModelLoading,
-			Div(ClassStr("inline-load"), Span(tr.T("model.wakingTitle")), LoadBar(tr, p.Model))),
-		Match(m.Content == "" && streaming,
-			Div(ClassStr("typing"), Role("status"), Span(ClassStr("sr-only"), tr.T("chat.typing")),
-				Span(ClassStr("dot")), Span(ClassStr("dot")), Span(ClassStr("dot")))),
-		Otherwise(RenderMarkdown(tr, blocks, m.Content, p.OnCopy, p.LoadPreset)),
-	)
 
 	showActions := !streaming && strings.TrimSpace(m.Content) != ""
 	metrics := metricsLine(tr, m, isAsst && !streaming)
 
 	return Li(
+		Data("turn", id),
+		AttrIf(p.Total > 0, "aria-setsize", strconv.Itoa(p.Total)),
+		AttrIf(p.Total > 0, "aria-posinset", strconv.Itoa(p.Index+1)),
 		ClassStr(ClassNames("msg", "msg-"+m.Role, When(isReminder, "is-reminder"), When(streaming, "is-streaming"), When(m.Error, "is-error"),
 			When(speakingNow, "is-speaking"), When(speakingNow && p.Voice.SpeakingDucked, "is-ducked"))),
 		Article(
 			AriaLabelledBy(headingID),
 			AriaBusy(streaming),
-			H3(ID(headingID), ClassStr("sr-only"), who),
-			If(isAsst, Div(ClassStr("avatar"), Mascot(tr, map[bool]string{true: "thinking", false: "ready"}[streaming], "sm", true))),
+			H3(ID(headingID), ClassStr("sr-only"), tr.T(whoKey)),
+			ui.If(isAsst, func() ui.Node {
+				return Div(ClassStr("avatar"), Mascot(tr, pick(streaming, "thinking", "ready"), "sm", true))
+			}),
 			Div(ClassStr("bubble"),
 				contents(images),
 				contents(files),
 				contents(reasoning),
 				contents(toolRuns),
 				body,
-				contents(If(showActions || metrics != nil, Div(ClassStr("msg-foot"),
-					If(showActions, ui.CreateElement(MessageActions, messageActionsProps{
-						ID: id, Content: m.Content, IsAssistant: isAsst, Error: m.Error, Running: p.Running,
-						TTSAvailable: p.TTSAvailable, Speaking: speakingNow,
-						OnCopy: p.OnCopy, OnRetry: p.OnRetry, OnFork: p.OnFork, OnSpeak: p.OnSpeak,
-					})),
-					metrics,
-				))),
+				contents(ui.If(showActions || metrics != nil, func() ui.Node {
+					return Div(ClassStr("msg-foot"),
+						ui.If(showActions, func() ui.Node {
+							return ui.CreateElement(MessageActions, messageActionsProps{
+								ID: id, Content: m.Content, IsAssistant: isAsst, Error: m.Error, Running: p.Running,
+								TTSAvailable: p.TTSAvailable, Speaking: speakingNow,
+								OnCopy: p.OnCopy, OnRetry: p.OnRetry, OnFork: p.OnFork, OnSpeak: p.OnSpeak,
+							})
+						}),
+						metrics,
+					)
+				})),
 			),
 		),
 	)

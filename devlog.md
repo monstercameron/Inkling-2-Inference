@@ -495,3 +495,67 @@ Regression tests: `internal/e2e/uibugs2_test.go`.
 - `.applet-frame` uses a theme surface instead of `#fff`, so there's no white flash in dark mode.
 - Transcript follow: a `chatStick` ref plus a post-commit layout effect (`followToEnd`). It follows new turns of any height and viewport shrinkage from the voice UI. It stops only when the reader scrolls up, which is detected both from scroll events and from the offset at the next commit, so a commit can't race the scroll event and pull the reader back down.
 - Menu reveal measures the menu at the end of its pop-in animation, so the scale-in no longer leaves it a few pixels clipped.
+
+### Inkling Remote: standalone phone app (2026-11-27)
+The server-rendered remote chat is replaced by a standalone client-side app. It keeps its own state on the phone and manages its own connection.
+- **Gateway, `internal/remote`:** `remote/main.go` is now a thin launcher.
+  - Serves a static, installable shell: the manifest, plus `mobile.wasm` compressed with gzip and revalidated on every load.
+  - JSON sign-in: `POST /gateway/pair` with the 8-digit code returns an HttpOnly, SameSite=Strict cookie valid for 30 days. Wrong codes are rate-limited to 5 a minute.
+  - Other endpoints: `/gateway/health`, `/gateway/sign-out`, and `/gateway/wake`, which starts the Studio server.
+  - Signed-in pass-through to Studio with streaming. Any tool group's `tools`/`call` endpoints are allowed, so new groups need no gateway change. Filesystem, browser automation, settings and decision admin stay on the laptop.
+  - Guards: the Host header must match exactly; state changes and WebSockets need the app's own Origin; Studio sees its own loopback origin, never the phone's cookie.
+- **Phone app:** `frontend/mobile_main.go` (`-tags inkling_mobile`) with views in `frontend/view/mobile.go` and `gwc_assets/src/mobile.css`, layered on `app.css`.
+  - Screens: pairing, chats list, full-screen chat (composer with a single stop/send/mic button), and settings (model, voice, theme, language, sign out). Android back works through the History API.
+  - Threads, drafts and preferences live in the phone's localStorage.
+  - Reuses Studio's ChatRunner (tools, memory, auto-speak), VoiceController (dictation, wake word), transcript and Markdown.
+- **Connection manager:** the rules (`domain.ClassifyConnection`, `ReconnectDelay`, `HealthPollInterval`) are pure and unit-tested.
+  - States: online, laptop-offline (offers to start Studio), unreachable (1–30 s backoff with jitter and a countdown), offline, signed-out.
+  - It re-probes immediately on `online`, on `visibilitychange`, and on Retry.
+- **LAN HTTPS proxy (`tools/lan_https.py --mobile`):** now streams responses on one pooled client, allows 32 MB uploads, and forwards PUT and DELETE.
+- **Nginx fragment:** `proxy_buffering off` and a 32 MB body limit.
+- **Build:** `go run ./tools/build -target remote` builds `mobile.wasm` and `bin/inkling-remote.exe`; `-target all` includes both. `remote/launch.py` uses it. The old `phone_main.go` is removed.
+- **Tests:**
+  - `internal/remote/gateway_test.go`: shell and assets, guards, pairing and rate limit, proxy allowlist, streaming.
+  - `internal/e2e/mobile_test.go`: pairing, chat, back navigation, persistence, sign-out, connection states. Runs on a 412 px touch device.
+- **Studio follow fix:** pinning to the end now scrolls instantly (a CSS smooth scroll read back its starting offset). The reader's input (wheel up, touch drag, PageUp/↑/Home) stops following before a commit can win the race.
+
+### Transcript: windowing, per-thread scroll memory, stable shell (2026-11-27)
+- **Windowed transcript:** threads over 40 turns are windowed (`view.transcript`).
+  - Only turns within about 1.5 viewports of the screen are rendered. Padding stands in for the rest, so a 400-turn thread keeps roughly 15 turns in the DOM.
+  - GWC's `VirtualList` and `virtualization.List` need a fixed row height, so this measures each rendered turn's pitch after every commit and estimates unmeasured turns at the average.
+  - The pure rules are in `domain/transcript.go`: `WindowForScroll`, `TurnPitches`, and `TurnWindow` with an open-ended `End = -1` so a followed window keeps the tail.
+- **Scroll memory:** positions are stored per thread as `domain.ScrollAnchor` (the turn at the top plus an offset into it, or "at end"), in localStorage (`inkling-studio-scroll-v1` / `inkling-remote-scroll-v1`).
+  - Writes are debounced, stale threads are pruned, and storage is capped at 500 entries.
+  - A thread reopens where you left it, after a switch or a reload. A thread you left at the end reopens at the end and follows it.
+- **Keeping the place:** padding and window changes aren't covered by browser scroll anchoring, so the transcript does it itself, with native anchoring off (`overflow-anchor: none`).
+  - It records the top turn right before a commit and restores it after. It skips the restore if you scrolled in between.
+  - A ResizeObserver corrects later shifts (fonts, images, applets), but only when the offset hasn't moved, so your own scrolling always wins.
+  - Positions are measured with in-flight entrance animations jumped to their end, since mid-animation they read 12 px off.
+- **Scroll listener:** the transcript uses one stable capture-phase listener instead of GWC's `OnScroll` prop. The prop could deliver a queued scroll to a handler already released by a re-render ("call to released function").
+- **Sidebar fix:** hiding or showing the sidebar rebuilt the whole workspace, scrolling the chat to the top and reloading applets. The cause was the optional scrim and error banner sitting before the workspace in positional reconciliation. Shell regions are now keyed, and so is the phone app's connection banner.
+- **Thread-switch fix:** removed Studio's delayed `scrollElementToBottom` on thread select. It could fire before the switch rendered and smooth-scroll the previous thread, corrupting its saved position. The post-commit pin already follows a new thread's end.
+- **Tests:** `internal/e2e/transcript_test.go` covers a 400-turn thread in Studio and on the phone. It checks the bounded DOM, first and last turns reachable, and position kept across thread switches, a reload, and a sidebar hide/show.
+
+### Chat polish: building applets, tool error cards, layout order (2026-11-27)
+- **Building state:** while an applet or chart is still streaming (`MarkdownBlock.Open`: no closing fence yet), its card shows `AppletBuilding`. The newest 18 code lines flow up under a blur and mask, with a shimmer sweep, a blinking caret, a spinner, a "Building your app…" label and a live line count. The finished preview then fades in. It's keyed separately from `AppletCard`, so hook order stays fixed.
+- **Tool runs:**
+  - Consecutive identical runs collapse into one entry with a ×N badge (`domain.GroupToolRuns`).
+  - Names are readable ("Applet preset source").
+  - Summaries drop wrapping quotes and the diagnostic "(request <id>)" (`domain.CleanToolSummary`); that ID was what kept identical failures from merging.
+  - Failures render as a compact two-line card instead of a tall monospace pill.
+- **Read-aloud highlight:** now a soft gradient rail beside the reply instead of a pulsing ring around it.
+- **Composer-above-transcript fix:** after the first message in a new thread, the composer jumped above the transcript. `Chat` swapped its root from the empty-state `<section>` to the transcript component, and GWC re-inserted the replacement after the composer. `Chat` now always renders through `transcript`, which renders the empty state in the same `<section>`. The composer is keyed too.
+- **Tests:** `internal/e2e/applet_build_test.go` checks the building card (spinner, blur, code flowing in, no half-written iframe), the preview after, one ×2 error card, and the transcript staying above the composer.
+
+### Applets blend into the chat (2026-11-27)
+- **No box:** the fixed 440 px frame inside a box is gone. Applets render with no border or background, under a slim Preview/Code toolbar, at their own content height, with nothing scrolling or clipped inside.
+- **Host kit (`internal/domain/applet_host.go`):** a small style and script, injected into every applet document (snippets, full HTML pages, charts) through `injectIntoHead`, which never puts anything before the doctype.
+  - It makes `html`/`body` transparent and auto-height, which overrides `100vh` centering.
+  - It reports the body's content height (`__inkling` "size") and applies the page's theme tokens sent back ("theme" → `--ink-*`, color-scheme).
+  - The snippet wrapper and SVG charts take their colors from those tokens, so applets follow light and dark themes.
+- **Page side (`installAppletBridge`, both apps):** answers "hello" with the theme and re-broadcasts it on theme change.
+  - It sizes the frame whose window sent the report, clamped to 48–2400 px.
+  - It freezes a frame that grows on more than 12 reports in 2 s, i.e. content chasing its own viewport. The sandbox is still `allow-scripts` only.
+- **Fallback:** a frame that never reports (scripts blocked) appears after 1.6 s at 440 px with its own scrolling.
+- **Known gap:** the Inkling Remote gateway's nonce-based CSP is inherited by srcdoc frames, so applet scripts (including the size report) don't run on the phone. A proper fix needs a separate frame origin; not done yet.
+- **Test:** `TestAppletBlendsAndSizesToContent` uses a full-page calculator with its own background and `min-height: 100vh`. It checks the frame fits the content (~700 px) and stays stable, there's no box, the app is transparent and in the page's color scheme, and the controls are on top.

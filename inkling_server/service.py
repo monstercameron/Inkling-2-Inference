@@ -1,6 +1,7 @@
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import inspect
 import json
 import os
@@ -11,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .settings import Settings
-from .errors import ModelLoadCancelled
+from .diagnostics import record
+from .errors import ModelLoadCancelled, error_message
 from .system_memory import system_memory
 
 
@@ -45,13 +47,17 @@ class ModelService:
         # so inference never queues behind file/search/memory threads on the default pool.
         self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inkling-gpu")
 
+    def is_busy(self) -> bool:
+        """Return True while the LLM is loading, unloading, or actively generating."""
+        return self._lock.locked() or self._active_cancel is not None
+
     def _run_exclusive(self, func, *args):
         with self._execution_lock:
             return func(*args)
 
     def _run_on_gpu(self, func, *args):
         loop = asyncio.get_running_loop()
-        return loop.run_in_executor(self._gpu_executor, self._run_exclusive, func, *args)
+        return loop.run_in_executor(self._gpu_executor, contextvars.copy_context().run, self._run_exclusive, func, *args)
 
     def _supports_reasoning(self, engine) -> bool:
         cached = self._engine_supports_reasoning_cache
@@ -137,6 +143,7 @@ class ModelService:
         async with self._lock:
             if self.engine:
                 raise RuntimeError("Unload the current model before loading it again.")
+            record("INFO", "inference", "model.loading", "Loading the configured model.")
             self.state = "loading"
             self.error = None
             cancel = threading.Event()
@@ -161,11 +168,14 @@ class ModelService:
                         await self._run_on_gpu(engine.unload)
                     self.state = "unloading" if self._unload_requests else "unloaded"
                     raise
+                record("INFO", "inference", "model.loaded", "Model load completed.")
                 self.engine = engine
                 self.state = "unloading" if self._unload_requests else "loaded"
             except ModelLoadCancelled:
                 self.state = "unloading" if self._unload_requests else "unloaded"
             except Exception as exc:
+                record("ERROR", "inference", "model.load_failed", "Could not load the configured model.", error=exc,
+                       hint="Inspect checkpoint availability, runtime dependencies and available GPU memory.")
                 self.state = "error"
                 self.error = str(exc)
                 raise
@@ -200,6 +210,7 @@ class ModelService:
                             self.error = None
                             raise
                     except Exception as exc:
+                        record("ERROR", "inference", "model.unload_failed", "Could not release the model.", error=exc)
                         self.state = "error"
                         self.error = str(exc)
                         raise
@@ -293,7 +304,9 @@ class ModelService:
                         result = engine.generate(messages, options, push_token, cancel)
                     push("done", result)
                 except Exception as exc:
-                    push("error", str(exc))
+                    record("ERROR", "inference", "generation.failed", "Token generation stopped before completion.", error=exc,
+                           hint="Check the model state and the failing inference frame.")
+                    push("error", error_message(exc))
 
             task = asyncio.ensure_future(self._run_on_gpu(run))
             try:
