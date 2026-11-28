@@ -6,14 +6,15 @@
 
 **One binary. Custom Blackwell NVFP4/MXFP8 inference. Local voice, KnowLine System-1 routing, live controllable applets, and a GoWebComponents v8 UI.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/monstercameron/Inkling-2-Inference/ci.yml?branch=master&label=CI&style=flat-square)](.github/workflows/ci.yml)
-[![Pages](https://img.shields.io/github/actions/workflow/status/monstercameron/Inkling-2-Inference/pages.yml?branch=master&label=Docs%20Pages&style=flat-square)](.github/workflows/pages.yml)
-[![Version](https://img.shields.io/badge/version-1.12.0-2dd4bf?style=flat-square)](VERSION)
+[![CI](https://img.shields.io/github/actions/workflow/status/monstercameron/Inkling-2-Inference/ci.yml?branch=master&label=CI&style=flat-square)](https://github.com/monstercameron/Inkling-2-Inference/actions/workflows/ci.yml)
+[![GitHub Pages](https://img.shields.io/github/actions/workflow/status/monstercameron/Inkling-2-Inference/pages.yml?branch=master&label=GitHub%20Pages&style=flat-square)](https://monstercameron.github.io/Inkling-2-Inference/)
+[![Live Docs](https://img.shields.io/badge/docs-monstercameron.github.io-2dd4bf?style=flat-square&logo=githubpages&logoColor=white)](https://monstercameron.github.io/Inkling-2-Inference/)
+[![Release](https://img.shields.io/github/v/tag/monstercameron/Inkling-2-Inference?label=version&color=2dd4bf&style=flat-square)](https://github.com/monstercameron/Inkling-2-Inference/tags)
 [![Stack](https://img.shields.io/badge/Go%201.27%20%2B%20Python%203.12-00ADD8?style=flat-square)](#architecture)
 [![Hardware](https://img.shields.io/badge/Blackwell%20NVFP4%20%2F%20MXFP8-76B900?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[**Quick Start**](#-quick-start) · [**Single-EXE Runtime**](#-single-exe-runtime) · [**Benchmarks**](#-benchmarks) · [**Capabilities**](#-capabilities) · [**Extending / Plugins**](docs/extending.md) · [**Architecture**](#-architecture) · [**API & MCP**](#-api-opencode--mcp) · [**GitHub Pages Docs**](docs/index.html)
+[**Quick Start**](#-quick-start) · [**Single-EXE Runtime**](#-single-exe-runtime) · [**Benchmarks**](#-benchmarks) · [**Capabilities**](#-capabilities) · [**Extending / Plugins**](docs/extending.md) · [**Architecture**](#-architecture) · [**API & MCP**](#-api-opencode--mcp) · [**GitHub Pages Docs**](https://monstercameron.github.io/Inkling-2-Inference/)
 
 </div>
 
