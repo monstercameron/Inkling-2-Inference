@@ -38,6 +38,8 @@ type DOMBridge struct {
 	OnScroll func(id string, fn func()) (stop func())
 	// ScrollToEnd jumps (instantly) to the end of the element.
 	ScrollToEnd func(id string)
+	// ToggleFullscreen shows the element full screen, or leaves full screen.
+	ToggleFullscreen func(id string)
 }
 
 // DOM is installed by the WASM host (frontend/host.go).
@@ -97,6 +99,12 @@ func domOnScroll(id string, fn func()) func() {
 func domScrollToEnd(id string) {
 	if DOM.ScrollToEnd != nil {
 		DOM.ScrollToEnd(id)
+	}
+}
+
+func domToggleFullscreen(id string) {
+	if DOM.ToggleFullscreen != nil {
+		DOM.ToggleFullscreen(id)
 	}
 }
 

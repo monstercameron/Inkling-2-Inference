@@ -145,7 +145,8 @@ func init() {
 		SetValue: setElementValue, OpensUpward: popupOpensUpward, Reveal: revealElement,
 		ScrollInfo: scrollInfo, MeasureRows: measureRows, TopRow: topRow, ScrollToRow: scrollToRow,
 		OnContentResize: onContentResize, OnScroll: onElementScroll,
-		ScrollToEnd: func(id string) { followToEnd(id, 0) },
+		ScrollToEnd:      func(id string) { followToEnd(id, 0) },
+		ToggleFullscreen: toggleFullscreen,
 	}
 }
 
@@ -323,6 +324,23 @@ func onElementScroll(id string, fn func()) func() {
 	return func() {
 		doc.Call("removeEventListener", "scroll", cb, opts)
 		cb.Release()
+	}
+}
+
+// toggleFullscreen runs inside the click that asked for it (browsers only
+// allow full screen from a user gesture).
+func toggleFullscreen(id string) {
+	doc := js.Global().Get("document")
+	el := doc.Call("getElementById", id)
+	if !el.Truthy() {
+		return
+	}
+	if cur := doc.Get("fullscreenElement"); cur.Truthy() && cur.Equal(el) {
+		doc.Call("exitFullscreen")
+		return
+	}
+	if el.Get("requestFullscreen").Truthy() {
+		el.Call("requestFullscreen")
 	}
 }
 

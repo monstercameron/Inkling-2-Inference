@@ -190,7 +190,8 @@ async def serve_mobile(interface, tls):
                        "if-none-match", "if-modified-since")
     keep = ("x-request-id", "content-type", "content-encoding", "content-length", "cache-control", "content-security-policy",
             "location", "set-cookie", "x-content-type-options", "referrer-policy", "x-frame-options",
-            "etag", "last-modified", "vary", "retry-after", "accept-ranges", "content-range")
+            "etag", "last-modified", "vary", "retry-after", "accept-ranges", "content-range",
+            "x-decoded-length")
 
     async def forward(request):
         if (ipaddress.ip_address(request.client.host) not in interface.network

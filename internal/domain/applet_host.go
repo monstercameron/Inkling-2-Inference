@@ -15,11 +15,36 @@ import "strings"
 // postMessage, never same-origin access.
 const appletHostKit = `<style id="inkling-host">
 html,body{background:transparent!important;height:auto!important;min-height:0!important}
-html[data-ink-sized]{overflow-x:auto;overflow-y:hidden}
+html[data-ink-sized]:not([data-ink-scroll]){overflow-x:auto;overflow-y:hidden}
 </style>
 <script>
 (function(){
   var root = document.documentElement, last = -1, queued = false;
+  // Viewport-filling layouts (height/min-height in vh on a wrapper) would
+  // grow with the frame forever; inside an embedded applet they mean "fill
+  // the screen", so they become content-sized instead.
+  var VH = /(^|[^\w.-])-?[0-9.]+[dsl]?vh\b/;
+  function tameStyle(st){
+    ['height', 'min-height', 'max-height', 'block-size', 'min-block-size', 'max-block-size'].forEach(function(prop){
+      var v = st.getPropertyValue(prop);
+      if (v && VH.test(v)) st.setProperty(prop, prop.indexOf('max') === 0 ? 'none' : 'auto', st.getPropertyPriority(prop));
+    });
+  }
+  function tameRules(rules){
+    for (var i = 0; i < rules.length; i++) {
+      if (rules[i].style) tameStyle(rules[i].style);
+      if (rules[i].cssRules) tameRules(rules[i].cssRules);
+    }
+  }
+  function tameViewport(){
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      var sh = document.styleSheets[i];
+      if (sh.ownerNode && sh.ownerNode.id === 'inkling-host') continue;
+      try { tameRules(sh.cssRules); } catch (e) {}
+    }
+    var els = document.querySelectorAll('[style*="vh"]');
+    for (var j = 0; j < els.length; j++) tameStyle(els[j].style);
+  }
   function height(){
     var b = document.body;
     if (!b) return 0;
@@ -38,13 +63,19 @@ html[data-ink-sized]{overflow-x:auto;overflow-y:hidden}
   function schedule(){ if (!queued) { queued = true; requestAnimationFrame(post); } }
   window.addEventListener('message', function(ev){
     var d = ev && ev.data;
-    if (!d || d.__inkling !== true || d.type !== 'theme' || !d.vars) return;
+    if (!d || d.__inkling !== true) return;
+    // The page stopped growing the frame (content keeps chasing the window,
+    // e.g. a canvas sized from innerHeight): scroll inside instead of clipping.
+    if (d.type === 'frozen') { root.setAttribute('data-ink-scroll', ''); return; }
+    if (d.type !== 'theme' || !d.vars) return;
     for (var k in d.vars) root.style.setProperty('--ink-' + k, String(d.vars[k]));
     root.style.colorScheme = d.scheme === 'light' ? 'light' : 'dark';
     root.setAttribute('data-ink-theme', d.scheme === 'light' ? 'light' : 'dark');
     schedule();
   });
   function start(){
+    tameViewport();
+    window.addEventListener('load', tameViewport);
     if (window.ResizeObserver) {
       var ro = new ResizeObserver(schedule);
       ro.observe(root);

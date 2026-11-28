@@ -235,11 +235,19 @@ func AppletBuilding(p appletProps) ui.Node {
 	)
 }
 
-// AppletCard previews sandboxed applets and charts.
+// AppletCard embeds a sandboxed applet or chart in the reply at its own
+// height (it never scrolls or clips inside), under a slim toolbar: Preview /
+// Code, Run / Stop, Reload, Full screen and Copy.
+//
+// Stop unmounts the iframe, so the app's timers, audio and animation frames
+// stop with it; Reload remounts a fresh one. Each body is keyed inside its own
+// container so swapping them never moves the toolbar.
 func AppletCard(p appletProps) ui.Node {
 	tr := UseTr()
+	id := "applet-" + ui.UseId()
 	mode := ui.UseState("preview")
 	rev := ui.UseState(0)
+	running := ui.UseState(true)
 	title := tr.T("md.applet")
 	icon := "apps"
 	if p.Lang == "chart" {
@@ -250,20 +258,62 @@ func AppletCard(p appletProps) ui.Node {
 		return Button(ClassStr(ClassNames("seg-btn", When(on, "is-active"))), Type("button"), AriaPressed(on),
 			OnClick(func() { mode.Set(id) }), Icon(icon), Span(tr.T(key)))
 	}
+	run := func() {
+		running.Set(true)
+		mode.Set("preview")
+		rev.Set(rev.Get() + 1)
+	}
+	toggle := func() {
+		if running.Get() {
+			running.Set(false)
+			return
+		}
+		run()
+	}
+	runIcon, runLabel := "stop", tr.T("md.stop")
+	if !running.Get() {
+		runIcon, runLabel = "play", tr.T("md.run")
+	}
 	srcdoc := ui.UseMemo(func() string { return domain.BuildAppletSrcDocWithConfig(p.Raw, p.Lang, p.Config) }, p.Raw, p.Lang, p.Config)
-	return Figure(ClassStr("applet"),
+	var body ui.Node
+	switch {
+	case mode.Get() == "code":
+		body = WithKey(Pre(TabIndex(0), Code(p.Raw)), "code")
+	case !running.Get():
+		body = WithKey(ui.CreateElement(appletStopped, appletStoppedProps{Title: title, Icon: icon, OnRun: run}), "stopped")
+	default:
+		body = WithKey(Iframe(ClassStr("applet-frame"), Attr("sandbox", "allow-scripts"),
+			Attr("srcdoc", srcdoc), Attr("title", title),
+			Attr("loading", "lazy"), Data("rev", strconv.Itoa(rev.Get()))), "run-"+strconv.Itoa(rev.Get()))
+	}
+	return Figure(ID(id), ClassStr(ClassNames("applet", When(!running.Get(), "is-stopped"))),
 		Div(ClassStr("block-head"),
 			Span(ClassStr("block-label"), Icon(icon), Span(title)),
 			Div(ClassStr("segmented segmented-sm"), Role("group"), AriaLabel(tr.T("md.viewMode")),
 				tab("preview", "eye", "md.preview"), tab("code", "code", "md.code")),
-			IconButton("refresh", tr.T("md.reload"), func() { rev.Set(rev.Get() + 1) }, ClassStr("icon-btn icon-btn-sm")),
+			IconButton(runIcon, runLabel, toggle, ClassStr("icon-btn icon-btn-sm applet-run"), AriaPressed(!running.Get())),
+			IconButton("refresh", tr.T("md.reload"), run, ClassStr("icon-btn icon-btn-sm applet-reload")),
+			IconButton("maximize", tr.T("md.fullscreen"), func() { domToggleFullscreen(id) }, ClassStr("icon-btn icon-btn-sm applet-full")),
 			IconButton("copy", tr.T("md.copyCode"), func() { p.OnCopy(p.Raw) }, ClassStr("icon-btn icon-btn-sm")),
 		),
-		ui.If(mode.Get() == "code", func() ui.Node { return Pre(TabIndex(0), Code(p.Raw)) }, func() ui.Node {
-			return Iframe(ClassStr("applet-frame"), Attr("sandbox", "allow-scripts"),
-				Attr("srcdoc", srcdoc), Attr("title", title),
-				Attr("loading", "lazy"), Data("rev", strconv.Itoa(rev.Get())))
-		}),
+		Div(ClassStr("applet-body"), body),
+	)
+}
+
+type appletStoppedProps struct {
+	Title string
+	Icon  string
+	OnRun func()
+}
+
+// appletStopped stands in for a stopped applet until it is run again.
+func appletStopped(p appletStoppedProps) ui.Node {
+	tr := UseTr()
+	return Div(ClassStr("applet-stopped"), Role("status"),
+		Span(ClassStr("applet-stopped-icon"), AriaHidden(true), Icon(p.Icon)),
+		Strong(tr.T("md.stopped")),
+		Span(ClassStr("applet-stopped-sub"), tr.T("md.stoppedSub")),
+		Button(ClassStr("btn btn-primary pressable applet-rerun"), Type("button"), OnClick(p.OnRun), Icon("play"), Span(tr.T("md.run"))),
 	)
 }
 

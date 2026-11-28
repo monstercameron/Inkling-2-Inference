@@ -560,6 +560,16 @@ The server-rendered remote chat is replaced by a standalone client-side app. It 
 - **Known gap:** the Inkling Remote gateway's nonce-based CSP is inherited by srcdoc frames, so applet scripts (including the size report) don't run on the phone. A proper fix needs a separate frame origin; not done yet.
 - **Test:** `TestAppletBlendsAndSizesToContent` uses a full-page calculator with its own background and `min-height: 100vh`. It checks the frame fits the content (~700 px) and stays stable, there's no box, the app is transparent and in the page's color scheme, and the controls are on top.
 
+### Applets: embedded at full height, with Run/Stop controls (2026-11-27)
+- **Problem:** apps whose wrapper was sized from the viewport (`height`/`min-height` in `vh`) grew with their own frame, tripped the growth guard and were left clipped in a small frame with an inner scrollbar.
+- **Host kit:** before the first size report (and again on `load`), `vh`-based heights in the app's stylesheets and inline styles become `auto` (`max-*` become `none`). Inside an embedded applet "fill the screen" means "fit the content". If the guard still freezes a frame, the page posts `frozen` once and the app then scrolls inside rather than clipping.
+- **Toolbar (`AppletCard`):** Preview / Code, **Run / Stop**, **Reload**, **Full screen**, Copy.
+  - Stop unmounts the iframe, which ends the app's timers, audio and animation frames, and shows a "Stopped" card with a Run button.
+  - Reload was a no-op (it only changed a data attribute); it now remounts a fresh frame.
+  - Full screen shows the whole card (toolbar included) on the page's canvas via `DOMBridge.ToggleFullscreen`; only there may a tall app scroll.
+  - The body is keyed inside `.applet-body`, so swapping code, stopped and running views never moves the toolbar. New `--border-dashed` token and `maximize` icon; strings in all five locales.
+- **Tests:** `internal/e2e/applet_controls_test.go` (a `height:100vh` + `min-height:100vh` wrapper sizes to its content, stays stable, isn't frozen and has no inner scrollbar; Stop/Run, Reload gives a fresh frame, Code/Preview, full screen in and out) and `frontend/view/applet_card_test.go` (toolbar, translations, stopped card).
+
 ### Phone: photos from the camera or library (2026-11-27)
 - **Attach menu:** the phone composer's attach button opens a menu (WAI-ARIA, opens above the composer) with Take photo, Photo library and File.
   - Take photo uses a hidden `accept="image/*" capture="environment"` input, which opens the rear camera on Android.
@@ -578,3 +588,62 @@ The server-rendered remote chat is replaced by a standalone client-side app. It 
 - **Android fallback:** some Android keyboards report their action key only as an `input` event of type `insertLineBreak`. That inserted break is removed and the message sent (`takeInsertedLineBreak`); GWC has no `beforeinput` prop.
 - **LAN proxy fix:** it no longer lets httpx request gzip on the client's behalf; it forwards the client's `Accept-Encoding` or `identity`.
 - **Test:** `internal/e2e/mobile_enter_test.go` covers Enter, Shift+Enter, IME composition, and the soft-keyboard line-break path.
+
+### Design tokens (2026-11-27)
+- **`gwc_assets/src/tokens.css`** is the one source of styling values, loaded before `app.css` and `mobile.css` on both page shells (Studio web host allowlist, gateway assets, build copy). It has three layers:
+  - **Reference palette** (`--ref-*`, used only in tokens.css).
+  - **Semantic tokens:** each color defined once with `light-dark()`; the theme is `color-scheme` on `<html>`, which replaced the duplicated light blocks for the media query and `data-theme`.
+  - **Scales:** `--text-*` (10 steps), `--weight-*`, `--r-*`, `--space-*`, `--z-*` (named layers), motion and layout.
+- **Migration:** `app.css`/`mobile.css` moved onto the tokens.
+  - 26 raw colors became semantic tokens or `color-mix()` of one. They were dark-theme-only alpha teals, violets and scrims, which were wrong in light mode.
+  - Also 108 font sizes (15 sizes snapped to the scale, at most ±0.5 px), 51 weights (13 → 6), 25 radii and 17 z-indexes.
+  - The dark and light canvases resolve to exactly the old values.
+- **Enforcement:** `internal/designtokens` (Go tests) fails on raw colors, sizes, weights, radii, large z-indexes, `--ref-*` outside tokens.css, and any undefined `var(--x)`. It also checks the shells load tokens first, and that the checker itself flags its rule examples. Exceptions need a `token-exempt` comment. Spacing isn't linted yet (the `--space-*` scale is for new rules).
+- **Applet bridge:** token values are now expressions, so `appletThemeMessage` resolves each color through a probe element to plain `rgb()`, and treats `color-scheme: light dark` as the system scheme.
+- **Docs:** `docs/design-tokens.md`, plus a rule in `AGENTS.md` (and `designtokens` added to its test command).
+- **Live server:** restarted the gateway with the new binary and the LAN proxy as WMI-created processes. The previous proxy, launched from a tool shell, had been terminated along with that shell.
+
+### Interaction tokens: hover, press, list entrance (2026-11-27)
+- **Tokens:** `tokens.css` gains interaction and motion tokens:
+  - state layers: `--state-hover`, `--state-press`
+  - press scales: `--press-scale` / `-icon` / `-row`
+  - hover lift: `--lift` / `--lift-sm`
+  - timing: `--t-instant`, `--ease-in-out`
+  - list entrance: `--stagger-step`, `--enter-shift`
+- **State layer:** rows and list controls get a `::after` wash, so it works over fills and gradients without overriding them. It applies on hover (only under `@media (hover: hover)`, so touch never shows a stuck hover) and on press (darker wash plus a small push):
+  - thread rows, menu items, disclosures, chips, segmented buttons and settings tabs;
+  - phone thread rows and the bottom navigation.
+- **Press and hover scales:** existing button and round-button press scales and card lifts now use the tokens. Search hits lift on hover.
+- **Staggered lists:** threads, menus, tool runs, search hits, attachments and phone settings cards rise in one after another (`list-in`, fill `backwards` so it never pins `transform`). This replaces the per-item fade/rise animations.
+- **Opt-in classes:** `.pressable` and `.stagger` for new features.
+- **Reduced motion:** also zeroes `animation-delay`, so staggered items never wait.
+- **Lint:** transition durations must use `--t-*`. The only exemptions are the reduced-motion overrides; one raw 120 ms became `--t-fast`.
+- **Test:** `internal/e2e/interaction_test.go` checks a thread row's hover wash, the different press wash with a scale under 1, and the staggered delays.
+
+### Whole design language as tokens (2026-11-27)
+- **One home for raw values:** `tokens.css` is now the only file with raw design values. It adds:
+  - **Space and sizes:** a 2 px space grid (`--space-N` = N × 2 px) for margins, paddings, gaps, offsets and small dimensions, plus named component dimensions (controls, icons, touch, switch, widths and heights of bubbles, dialogs, popovers, toasts, code/table/reasoning panes, mascot, thumbnails, phone shell).
+  - **Borders and focus:** `--border*`, `--border-width*`; `--focus-outline*` and offsets.
+  - **Shadows and effects:** rings (`--ring-*`), button and accent shadows, glows, drop shadows, glass and scrim blurs, the page canvas, link and select decoration.
+  - **Type and opacity:** line heights (`--leading-*`) and letter spacing (`--tracking-*`); opacity roles (`--opacity-*`).
+- **Migration:** about 800 replacements across `app.css` and `mobile.css`. Odd pixel values snapped to the 2 px grid (±1 px). The phone shell's local custom properties moved into tokens.css as `--phone-*` / `--touch`. Visual check in Studio dark/light and the phone showed no regressions.
+- **Lint (`internal/designtokens/language_test.go`):** every declaration outside `@keyframes` is checked whole (multi-line too) for raw px in spacing, sizes, grid tracks, offsets, borders, outlines, shadows, filters, backgrounds, masks and link decoration, and for raw line-height, letter-spacing and opacity. It also enforces the breakpoint set (640/720/860/1100) and forbids defining custom properties outside tokens.css. Probe violations were all caught.
+- **Docs:** `docs/design-tokens.md` documents the full language, plus `AGENTS.md` and the package doc.
+
+### Splash screen and playful motion (2026-11-27)
+- **Splash:** one shared component, styled in `app.css` and used by both shells, replacing the old `.boot`/`.m-boot` screens.
+  - Drifting ink blobs (morphing border-radius) and eight rising bubbles.
+  - The mascot drops in with squash and stretch, then wiggles over a breathing shadow.
+  - An "Ink·ling" wordmark that hops in letter by letter and waves.
+  - Quirky status lines that rotate in the stored or browser language (en/es/de/ja/ar).
+  - A real download-progress bar. The inline loader counts decoded bytes from `Content-Length`; the gateway adds `X-Decoded-Length` for its gzip bundle, and the LAN proxy forwards it.
+- **Exit:** `hideBootScreen` plays an ink-wipe exit (`clip-path` circle plus mascot zoom), then hides. It hides immediately under reduced motion (system or the app's setting). The splash ignores pointer events while leaving.
+- **Playful motion:**
+  - messages: user bubbles pop from the composer side, Inkling's swing in (mirrored in RTL);
+  - icons: tilt on hover; copied ticks and finished tool chips pop-spin; failed tools and banner/connection icons wobble;
+  - fields and checkboxes: `aria-invalid` fields shake; checkboxes pop;
+  - surfaces: toasts, dialogs, menus, popovers and banners use `--ease-bounce`;
+  - small touches: reminders ring their bell, the mascot jiggles on press, and the model dot has a heartbeat while waking;
+  - phone: directional screen slides, the active tab hops, the new-chat button nudges every few seconds.
+- **Tokens:** `--ease-bounce`, `--ease-in`, `--t-playful`, `--t-splash-exit`, `--tilt`, `--tilt-scale`, plus splash sizes. Keyframes hold the motion shapes. The design-token lint passes.
+- **Tests:** `internal/e2e/splash_test.go` covers both shells (wordmark, status line, progress reaching 100, ink-wipe exit then hidden), checks that reduced motion skips the exit, and checks the message entrance animations. The gateway test asserts `X-Decoded-Length`.

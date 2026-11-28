@@ -12,11 +12,19 @@
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <div id="boot-banner" class="boot" role="progressbar" aria-label="Inkling Studio" aria-busy="true">
-    <div>
-      <img class="boot-mark" src="/agent-icon.png" alt="" width="92" height="92">
-      <div class="boot-bar" aria-hidden="true"></div>
-      <p id="boot-text" class="boot-error" hidden></p>
+  <!-- Splash: shown until the app mounts (hideBootScreen), then wiped away. -->
+  <div id="boot-banner" class="splash" role="progressbar" aria-label="Inkling Studio" aria-busy="true" aria-valuemin="0" aria-valuemax="100">
+    <div class="splash-ink" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="splash-bubbles" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <div class="splash-stage">
+      <div class="splash-mascot" aria-hidden="true">
+        <img src="/agent-icon.png" alt="" width="112" height="112">
+        <span class="splash-shadow"></span>
+      </div>
+      <p class="splash-word" aria-hidden="true"><span>I</span><span>n</span><span>k</span><span>l</span><span>i</span><span>n</span><span>g</span><small>Studio</small></p>
+      <p id="boot-line" class="splash-line" aria-live="polite"></p>
+      <div class="splash-bar" aria-hidden="true"><span id="boot-fill"></span></div>
+      <p id="boot-text" class="splash-error" role="alert" hidden></p>
     </div>
   </div>
   <div id="app"></div>
@@ -24,15 +32,48 @@
   <script src="/wasm_exec.js"></script>
   <script>
     (async () => {
+      const LINES = {
+        en: ["Waking the octopus…", "Untangling tentacles…", "Refilling the ink…", "Warming up the brain cells…", "Polishing the suction cups…"],
+        es: ["Despertando al pulpo…", "Desenredando tentáculos…", "Rellenando la tinta…", "Calentando las neuronas…", "Puliendo las ventosas…"],
+        de: ["Der Oktopus wird geweckt…", "Tentakel werden entwirrt…", "Tinte wird nachgefüllt…", "Die Gehirnzellen wärmen sich auf…", "Saugnäpfe werden poliert…"],
+        ja: ["タコを起こしています…", "触手をほどいています…", "インクを補充しています…", "脳みそをウォーミングアップ中…", "吸盤をみがいています…"],
+        ar: ["نوقظ الأخطبوط…", "نفكّ تشابك المجسّات…", "نعيد تعبئة الحبر…", "ندفّئ خلايا الدماغ…", "نلمّع الممصّات…"]
+      };
+      let lang = "en";
+      try { lang = (localStorage.getItem("inkling-studio-locale") || navigator.language || "en").slice(0, 2).toLowerCase(); } catch {}
+      const lines = LINES[lang] || LINES.en;
+      if (LINES[lang]) { document.documentElement.lang = lang; document.documentElement.dir = lang === "ar" ? "rtl" : "ltr"; }
+      const banner = document.getElementById("boot-banner"), line = document.getElementById("boot-line"), fill = document.getElementById("boot-fill");
+      let n = 0;
+      const say = () => { line.textContent = lines[n++ % lines.length]; line.classList.remove("is-swap"); void line.offsetWidth; line.classList.add("is-swap"); };
+      say();
+      const ticker = setInterval(() => banner.hidden ? clearInterval(ticker) : say(), 1600);
       try {
         const go = new Go();
         const res = await fetch("/app.wasm");
-        const clone = res.clone();
+        if (!res.ok) throw new Error("The app failed to download (" + res.status + ").");
+        // Real progress when the decoded size is known.
+        const total = +(res.headers.get("x-decoded-length") || (res.headers.get("content-encoding") ? 0 : res.headers.get("content-length")) || 0);
+        let body = res.body;
+        if (total > 0 && body && window.TransformStream) {
+          let seen = 0;
+          banner.classList.add("has-progress");
+          body = body.pipeThrough(new TransformStream({ transform(chunk, out) {
+            seen += chunk.byteLength;
+            const pct = Math.min(100, Math.round(seen * 100 / total));
+            fill.style.width = pct + "%";
+            banner.setAttribute("aria-valuenow", pct);
+            out.enqueue(chunk);
+          } }));
+        }
         let inst;
-        try { inst = await WebAssembly.instantiateStreaming(res, go.importObject); }
-        catch { inst = await WebAssembly.instantiate(await clone.arrayBuffer(), go.importObject); }
+        try { inst = await WebAssembly.instantiateStreaming(new Response(body, { headers: { "Content-Type": "application/wasm" } }), go.importObject); }
+        catch { inst = await WebAssembly.instantiate(await (await fetch("/app.wasm")).arrayBuffer(), go.importObject); }
+        banner.classList.add("is-ready");
         go.run(inst.instance);
       } catch (e) {
+        clearInterval(ticker);
+        banner.classList.add("is-error");
         const t = document.getElementById("boot-text");
         if (t) { t.hidden = false; t.textContent = String(e && e.message ? e.message : e); }
       }

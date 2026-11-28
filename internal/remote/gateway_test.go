@@ -127,6 +127,9 @@ func TestShellAndInstallAssets(t *testing.T) {
 		}
 	}
 	gz := f.do(t, http.MethodGet, "/mobile.wasm", "", nil, map[string]string{"Accept-Encoding": "gzip"})
+	if d := gz.Header.Get("X-Decoded-Length"); d != "16384" {
+		t.Fatalf("X-Decoded-Length=%q; the splash needs the decoded size for progress", d)
+	}
 	if gz.Header.Get("Content-Encoding") != "gzip" || gz.Header.Get("Content-Type") != "application/wasm" {
 		t.Fatalf("wasm not compressed: %v", gz.Header)
 	}

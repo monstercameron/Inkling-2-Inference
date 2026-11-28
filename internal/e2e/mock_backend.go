@@ -47,6 +47,8 @@ type MockBackend struct {
 	// the UI while speech is loading or a title refinement is in flight.
 	TTSDelay      time.Duration
 	TitleDelay    time.Duration
+	// NextApplet is the applet source a "custom-applet" prompt replies with.
+	NextApplet string
 	loadCalls     int
 	unloadCalls   int
 	settingsSaves int
@@ -906,6 +908,13 @@ func (m *MockBackend) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 			{"index": 1, "id": "call_a2", "type": "function", "function": map[string]any{"name": "applet_preset_source", "arguments": `{}`}},
 		}}, nil, nil)
 		emitChunk(map[string]any{}, "tool_calls", nil)
+
+	case strings.Contains(lower, "custom-applet"):
+		m.mu.Lock()
+		src := m.NextApplet
+		m.mu.Unlock()
+		emitChunk(map[string]any{"content": "Here it is:\n\n```applet\n" + src + "\n```\n"}, nil, nil)
+		emitChunk(map[string]any{}, "stop", map[string]any{"time_to_first_token_seconds": 0.1, "tokens_per_second": 50.0})
 
 	case strings.Contains(lower, "calc-applet"):
 		// A full HTML app with its own dark page background and 100vh

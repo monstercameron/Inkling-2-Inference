@@ -29,6 +29,7 @@ var (
 	declRe    = regexp.MustCompile(`([a-zA-Z-]+)\s*:\s*([^;{}]+)`)
 	selectorZ = regexp.MustCompile(`^-?[0-9]+$`)
 	rawPx     = regexp.MustCompile(`(^|[\s(,])[1-9][0-9.]*px\b`)
+	rawTime   = regexp.MustCompile(`(^|[\s,(])[0-9.]+m?s\b`)
 	weightNum = regexp.MustCompile(`^[1-9]00$|^[1-9][0-9]{2}$`)
 )
 
@@ -96,6 +97,10 @@ func check(prop, value string) string {
 	case "border-radius", "border-start-start-radius", "border-start-end-radius", "border-end-start-radius", "border-end-end-radius":
 		if rawPx.MatchString(" " + value) {
 			return prop + " " + value + ": use var(--r-*)"
+		}
+	case "transition", "transition-duration":
+		if rawTime.MatchString(" " + value) {
+			return prop + " " + value + ": use the motion tokens var(--t-*)"
 		}
 	case "z-index":
 		if selectorZ.MatchString(value) {
@@ -219,6 +224,10 @@ func TestRuleExamples(t *testing.T) {
 		{"z-index", "900"}:                                                 true,
 		{"z-index", "2"}:                                                   false,
 		{"z-index", "var(--z-toast)"}:                                      false,
+		{"transition", "opacity 200ms ease"}:                               true,
+		{"transition", "transform var(--t-fast) var(--ease-out)"}:          false,
+		{"transition-duration", "0.3s"}:                                    true,
+		{"transition-duration", "var(--t-instant)"}:                        false,
 	}
 	for in, want := range flagged {
 		if got := check(in[0], in[1]) != ""; got != want {

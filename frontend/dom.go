@@ -438,6 +438,14 @@ func sizeAppletFrame(source, height js.Value) {
 			ds.Set("growSince", strconv.FormatInt(since, 10))
 			ds.Set("growCount", strconv.Itoa(count))
 			if count > 12 {
+				// Stop growing it, and let the applet scroll inside instead of clipping.
+				if ds.Get("frozen").IsUndefined() {
+					ds.Set("frozen", "1")
+					msg := js.Global().Get("Object").New()
+					msg.Set("__inkling", true)
+					msg.Set("type", "frozen")
+					source.Call("postMessage", msg, "*")
+				}
 				return
 			}
 		}
@@ -552,10 +560,28 @@ func followToEnd(id string, lastTop float64) (top float64, followed bool) {
 
 // hideBootScreen removes the pre-WASM loading screen.
 func hideBootScreen() {
-	if b := js.Global().Get("document").Call("getElementById", "boot-banner"); !b.IsNull() && !b.IsUndefined() {
-		b.Set("hidden", true)
+	doc := js.Global().Get("document")
+	b := doc.Call("getElementById", "boot-banner")
+	if b.IsNull() || b.IsUndefined() || b.Get("hidden").Bool() {
+		return
 	}
+	// The splash leaves with an ink wipe (CSS .is-leaving), then is hidden.
+	// Reduced motion (system or the app's own setting) skips the flourish.
+	reduce := doc.Get("documentElement").Call("getAttribute", "data-motion").String() == "reduce"
+	if mq := js.Global().Call("matchMedia", "(prefers-reduced-motion: reduce)"); mq.Truthy() && mq.Get("matches").Bool() {
+		reduce = true
+	}
+	b.Call("setAttribute", "aria-busy", "false")
+	if reduce {
+		b.Set("hidden", true)
+		return
+	}
+	b.Get("classList").Call("add", "is-leaving")
+	time.AfterFunc(splashExit, func() { b.Set("hidden", true) })
 }
+
+// splashExit matches --t-splash-exit in tokens.css.
+const splashExit = 700 * time.Millisecond
 
 // copyToClipboard copies text and reports whether it worked. The async
 // Clipboard API only exists in secure contexts (HTTPS, localhost); plain-HTTP

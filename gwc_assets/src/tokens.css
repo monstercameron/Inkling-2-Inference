@@ -161,7 +161,9 @@
   --r-xl: 22px;
   --r-full: 999px;
 
-  /* Space (4px grid with half steps) */
+  /* Space: one 2px grid (--space-N = N × 2px) for margins, paddings, gaps,
+     offsets and small dimensions alike. */
+  --space-px: 1px;
   --space-1: 2px;
   --space-2: 4px;
   --space-3: 6px;
@@ -170,9 +172,161 @@
   --space-6: 12px;
   --space-7: 14px;
   --space-8: 16px;
+  --space-9: 18px;
   --space-10: 20px;
+  --space-11: 22px;
   --space-12: 24px;
+  --space-13: 26px;
+  --space-14: 28px;
+  --space-15: 30px;
   --space-16: 32px;
+  --space-17: 34px;
+  --space-18: 36px;
+  --space-19: 38px;
+  --space-20: 40px;
+  --space-24: 48px;
+  --space-30: 60px;
+  --space-42: 84px;
+  --space-48: 96px;
+
+  /* Borders */
+  --border-width: 1px;
+  --border-width-2: 2px;
+  --border-width-3: 3px;
+  --border: var(--border-width) solid var(--line);
+  --border-strong: var(--border-width) solid var(--line-strong);
+  --border-dashed: var(--border-width) dashed var(--line-strong);
+
+  /* Focus */
+  --focus-width: 2px;
+  --focus-width-touch: 3px;    /* phone controls */
+  --focus-offset: 2px;
+  --focus-offset-lg: 3px;
+  --focus-offset-inset: -4px;  /* rings drawn inside a scrolling panel */
+  --focus-outline: var(--focus-width) solid var(--focus);
+  --focus-outline-touch: var(--focus-width-touch) solid var(--focus);
+
+  /* Rings (box-shadow outlines) and glows */
+  --ring-hairline: 0 0 0 var(--space-px) var(--line);
+  --ring-soft: 0 0 0 var(--space-2) var(--accent-soft);        /* focused field, composer */
+  --ring-soft-sm: 0 0 0 3px var(--accent-soft);                 /* focused input */
+  --ring-accent-inset: 0 0 0 var(--space-px) var(--accent) inset;
+  --ring-focus-inset: 0 0 0 var(--focus-width) var(--focus) inset;
+  --ring-ok: 0 0 0 var(--space-2) color-mix(in srgb, var(--ok) 22%, transparent);
+  --ring-pulse: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  --ring-none: 0 0 0 3px transparent;
+  --glow-ok: 0 0 var(--space-5) var(--ok);
+  --glow-accent: 0 0 var(--space-11) color-mix(in srgb, var(--accent) 30%, transparent);
+
+  /* Button and accent shadows */
+  --shadow-btn: 0 var(--space-px) 0 var(--sheen) inset, 0 var(--space-3) var(--space-9) color-mix(in srgb, var(--accent-strong) 22%, transparent);
+  --shadow-btn-hover: 0 var(--space-4) var(--space-13) color-mix(in srgb, var(--accent-strong) 32%, transparent);
+  --shadow-accent: 0 var(--space-3) var(--space-9) color-mix(in srgb, var(--accent-strong) 30%, transparent);
+  --shadow-accent-hover: 0 var(--space-5) var(--space-13) color-mix(in srgb, var(--accent-strong) 40%, transparent);
+  --drop-accent: drop-shadow(0 var(--space-7) var(--space-13) color-mix(in srgb, var(--accent-strong) 28%, transparent));
+  --drop-violet: drop-shadow(0 var(--space-5) var(--space-10) color-mix(in srgb, var(--violet) 20%, transparent));
+
+  /* Glass, scrims and soft focus */
+  --glass: blur(var(--space-8)) saturate(1.2);
+  --glass-strong: blur(var(--space-9)) saturate(1.2);
+  --glass-plain: blur(var(--space-8));
+  --backdrop-scrim: blur(var(--space-3));
+  --backdrop-scrim-light: blur(var(--space-1));
+  --blur-halo: blur(var(--space-3));
+  --blur-veil: blur(1.4px);     /* code flowing in under the build veil */
+  --filter-asleep: grayscale(0.35) brightness(0.88) var(--drop-violet);
+
+  /* Text rhythm */
+  --leading-none: 1;
+  --leading-tight: 1.2;
+  --leading-snug: 1.35;
+  --leading-normal: 1.5;
+  --leading-body: 1.55;
+  --leading-relaxed: 1.65;
+  --leading-loose: 1.7;
+  --leading-cjk: 1.75;        /* Arabic and Japanese body text */
+  --tracking-tighter: -0.02em;
+  --tracking-tight: -0.01em;
+  --tracking-wide: 0.02em;
+  --tracking-caps: 0.06em;    /* uppercase labels */
+  --tracking-code: 0.3em;     /* sign-in code */
+
+  /* Opacity roles */
+  --opacity-disabled: 0.45;
+  --opacity-faint: 0.4;
+  --opacity-dim: 0.6;
+  --opacity-muted: 0.65;
+  --opacity-soft: 0.7;
+  --opacity-veil: 0.8;
+
+  /* Canvas: the page background, glows layered over --bg */
+  --canvas:
+    radial-gradient(1200px 700px at 12% -10%, var(--bg-glow-1), transparent 60%),
+    radial-gradient(900px 600px at 105% 110%, var(--bg-glow-2), transparent 60%),
+    var(--bg);
+  --canvas-phone:
+    radial-gradient(900px 500px at 100% -10%, var(--bg-glow-2), transparent 60%),
+    radial-gradient(700px 420px at -10% 0%, var(--bg-glow-1), transparent 60%),
+    var(--bg);
+
+  /* Links and native-control decoration */
+  --underline-offset: 3px;
+  --underline-thickness: 1px;
+  --underline-thickness-hover: 2px;
+  --select-arrow-size: 5px;
+  --select-arrow-inset: 18px;     /* first arrow stroke from the end edge */
+  --select-arrow-inset-2: 13px;   /* second arrow stroke */
+
+  /* Phone shell */
+  --phone-bar-h: 56px;
+  --phone-nav-h: 64px;
+  --phone-safe-top: env(safe-area-inset-top, 0px);
+  --phone-safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  /* Component dimensions */
+  --control-h: var(--space-20);      /* inputs, compact buttons, send */
+  --touch: var(--space-24);          /* minimum touch target */
+  --icon-xs: var(--space-7);
+  --icon-sm: var(--space-8);
+  --icon-md: var(--space-9);
+  --icon-lg: var(--space-10);
+  --icon-xl: var(--space-11);
+  --list-row-h: 68px;                /* phone thread rows */
+  --fab-h: 56px;
+  --switch-w: var(--space-24);
+  --switch-h: var(--space-14);
+  --thumb: 112px;                    /* image thumbnails in messages */
+  --callout-icon: 42px;
+  --mascot-xl: 148px;
+  --mascot-xl-img: 120px;
+  --boot-mark: 92px;
+  --boot-bar-w: 120px;
+  --splash-mascot: 112px;
+  --splash-bar-w: 200px;
+  --splash-blob: 46vmax;             /* ink blobs behind the splash */
+  --kv-label-w: 120px;               /* key/value list label column */
+  --settings-nav-w: 232px;           /* settings dialog section list */
+  --menu-min-w: 200px;
+  --attachment-max-w: 240px;
+  --sidebar-drawer-w: 320px;
+  --pair-w: 340px;
+  --popover-w: 360px;
+  --toast-w: 380px;
+  --boot-text-w: 420px;
+  --lede-w: 520px;
+  --callout-w: 560px;
+  --prose-w: 620px;                  /* user bubbles, dialog intros */
+  --narrow-w: 760px;                 /* empty state, phone column */
+  --dialog-w: 960px;
+  --deck-w: 1060px;
+  --reasoning-max-h: 320px;
+  --table-max-h: 460px;
+  --code-max-h: 520px;
+  --applet-min-h: 160px;
+  --applet-build-h: 300px;
+  --panel-min-h: 220px;
+  --dialog-settings-h: 720px;
+  --dialog-max-h: 780px;
 
   /* Layers: every stacking level outside local (0–3) stacking */
   --z-sticky: 20;        /* app bars, sticky headers */
@@ -190,10 +344,29 @@
 
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --t-fast: 140ms;
-  --t-med: 240ms;
-  --t-slow: 420ms;
+  --ease-bounce: cubic-bezier(0.34, 1.9, 0.5, 1);   /* playful overshoot */
+  --ease-in: cubic-bezier(0.5, 0, 0.75, 0);         /* exits */
+  --t-playful: 520ms;    /* quirky one-shot flourishes */
+  --t-splash-exit: 680ms;
+  --t-instant: 80ms;     /* press feedback */
+  --t-fast: 140ms;       /* hover, color changes */
+  --t-med: 240ms;        /* entrances, small movements */
+  --t-slow: 420ms;       /* large surfaces, page-level */
+  --stagger-step: 28ms;  /* delay between list items entering */
+  --enter-shift: 6px;    /* how far a list item rises as it enters */
+
+  /* Interaction: the same feedback for everything pressable */
+  --state-hover: color-mix(in srgb, var(--text) 6%, transparent);   /* wash on hover (pointer devices) */
+  --state-press: color-mix(in srgb, var(--text) 11%, transparent);  /* wash while pressed */
+  --press-scale: 0.97;       /* buttons, cards */
+  --press-scale-icon: 0.92;  /* icon and round buttons */
+  --press-scale-row: 0.985;  /* full-width rows: a subtle push */
+  --lift: -3px;              /* hover lift for cards */
+  --lift-sm: -2px;           /* hover lift for small controls */
+  --tilt: -10deg;            /* playful icon tilt on hover */
+  --tilt-scale: 1.1;
 
   /* Layout */
   --sidebar-w: 288px;

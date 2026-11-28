@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -398,6 +399,8 @@ func (a *assetCache) serve(w http.ResponseWriter, r *http.Request, name string) 
 	body := f.raw
 	if f.gz != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		h.Set("Content-Encoding", "gzip")
+		// The splash shows real download progress: it counts decoded bytes.
+		h.Set("X-Decoded-Length", strconv.Itoa(len(f.raw)))
 		body = f.gz
 	}
 	http.ServeContent(w, r, name, f.mod, bytes.NewReader(body))
