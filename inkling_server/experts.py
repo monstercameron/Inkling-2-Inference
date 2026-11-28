@@ -19,14 +19,14 @@ from .quantization import (
 
 def _forward_nvfp4(self, hidden_states, top_k_index, top_k_weights):
     num_tokens = hidden_states.shape[0]
-    if num_tokens < 16 and self.hidden_dim % 256 == 0 and self.intermediate_dim % 128 == 0:
+    if num_tokens < 4 and self.hidden_dim % 256 == 0 and self.intermediate_dim % 128 == 0:
         return decode_nvfp4_experts_fused(
             hidden_states, top_k_index, top_k_weights,
             self.w13_weight, self.w13_scale, self.w13_factor,
             self.w2_weight, self.w2_scale, self.w2_factor,
             self.intermediate_dim,
         )
-    if num_tokens >= 16 and self.hidden_dim % 128 == 0 and self.intermediate_dim % 128 == 0:
+    if num_tokens >= 4 and self.hidden_dim % 128 == 0 and self.intermediate_dim % 128 == 0:
         return prefill_nvfp4_experts_grouped(
             hidden_states, top_k_index, top_k_weights,
             self.w13_weight, self.w13_scale, self.w13_factor,
@@ -60,14 +60,14 @@ def _forward_nvfp4(self, hidden_states, top_k_index, top_k_weights):
 
 def _forward_mxfp8(self, hidden_states, top_k_index, top_k_weights):
     num_tokens = hidden_states.shape[0]
-    if num_tokens < 16 and self.hidden_dim % 256 == 0 and self.intermediate_dim % 128 == 0:
+    if num_tokens < 4 and self.hidden_dim % 256 == 0 and self.intermediate_dim % 128 == 0:
         return decode_mxfp8_experts_fused(
             hidden_states, top_k_index, top_k_weights,
             self.w13_weight, self.w13_scale,
             self.w2_weight, self.w2_scale,
             self.intermediate_dim,
         )
-    if num_tokens >= 16 and self.hidden_dim % 128 == 0 and self.intermediate_dim % 128 == 0:
+    if num_tokens >= 4 and self.hidden_dim % 128 == 0 and self.intermediate_dim % 128 == 0:
         return prefill_mxfp8_experts_grouped(
             hidden_states, top_k_index, top_k_weights,
             self.w13_weight, self.w13_scale,

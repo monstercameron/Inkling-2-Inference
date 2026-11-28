@@ -25,6 +25,7 @@ def _decode_attn_static_kernel(
     HEAD_DIM: tl.constexpr,
     REL_EXTENT: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    KV_RING_CAP: tl.constexpr,
     BLOCK_KV: tl.constexpr,
 ):
     """CUDA-Graph-safe decode attention: reads pos from GPU, computes ring/linear distances on-device."""
@@ -34,7 +35,12 @@ def _decode_attn_static_kernel(
     q = tl.load(q_ptr + head * HEAD_DIM + d).to(tl.float32) * scaling
 
     pos = tl.load(pos_ptr).to(tl.int64)
-    kv_len = tl.minimum(pos + 1, SLIDING_WINDOW) if SLIDING_WINDOW > 0 else (pos + 1)
+    if SLIDING_WINDOW > 0:
+        k_min = tl.maximum(pos - SLIDING_WINDOW + 1, 0)
+        kv_len = pos - k_min + 1
+    else:
+        k_min = tl.zeros((), dtype=tl.int64)
+        kv_len = pos + 1
 
     m_i = tl.load(sinks_ptr + head).to(tl.float32)
     l_i = 1.0
@@ -47,20 +53,19 @@ def _decode_attn_static_kernel(
 
     start = tl.zeros((), dtype=tl.int64)
     while start < kv_len:
-        kv_offs = start + kv_offs_base
-        kv_mask = kv_offs < kv_len
+        idx = start + kv_offs_base
+        kv_mask = idx < kv_len
+        k_pos = k_min + idx
+        kv_slot = (k_pos & (KV_RING_CAP - 1)) if KV_RING_CAP > 0 else k_pos
 
         k_tile = tl.load(
-            k_ptr + k_head_base + kv_offs[:, None] * k_stride_s + d[None, :],
+            k_ptr + k_head_base + kv_slot[:, None] * k_stride_s + d[None, :],
             mask=kv_mask[:, None],
             other=0.0,
         ).to(tl.float32)
         scores = tl.sum(k_tile * q[None, :], axis=1)
 
-        if SLIDING_WINDOW > 0:
-            dist = (pos - kv_offs) & (SLIDING_WINDOW - 1)
-        else:
-            dist = pos - kv_offs
+        dist = pos - k_pos
         valid_rel = kv_mask & (dist >= 0) & (dist < REL_EXTENT)
         safe_dist = tl.where(valid_rel, dist, 0)
         bias = tl.load(rel_logits_ptr + rel_head_base + safe_dist, mask=valid_rel, other=0.0).to(tl.float32)
@@ -72,7 +77,7 @@ def _decode_attn_static_kernel(
         l_i = l_i * alpha + tl.sum(p, axis=0)
 
         v_tile = tl.load(
-            v_ptr + v_head_base + kv_offs[:, None] * v_stride_s + d[None, :],
+            v_ptr + v_head_base + kv_slot[:, None] * v_stride_s + d[None, :],
             mask=kv_mask[:, None],
             other=0.0,
         ).to(tl.float32)
@@ -96,6 +101,7 @@ def _decode_attn_gqa3_splitkv_p1(
     HEAD_DIM: tl.constexpr,
     REL_EXTENT: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    KV_RING_CAP: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_KV: tl.constexpr,
 ):
@@ -113,7 +119,12 @@ def _decode_attn_gqa3_splitkv_p1(
     q2 = tl.load(q_ptr + h2 * HEAD_DIM + d).to(tl.float32) * scaling_log2
 
     pos = tl.load(pos_ptr).to(tl.int64)
-    kv_len = tl.minimum(pos + 1, SLIDING_WINDOW) if SLIDING_WINDOW > 0 else (pos + 1)
+    if SLIDING_WINDOW > 0:
+        k_min = tl.maximum(pos - SLIDING_WINDOW + 1, 0)
+        kv_len = pos - k_min + 1
+    else:
+        k_min = tl.zeros((), dtype=tl.int64)
+        kv_len = pos + 1
 
     total_blocks = (kv_len + BLOCK_KV - 1) // BLOCK_KV
     blocks_per_split = (total_blocks + NUM_SPLITS - 1) // NUM_SPLITS
@@ -136,11 +147,13 @@ def _decode_attn_gqa3_splitkv_p1(
 
     blk = start_blk
     while blk < end_blk:
-        kv_offs = blk * BLOCK_KV + kv_offs_base
-        kv_mask = kv_offs < kv_len
+        idx = blk * BLOCK_KV + kv_offs_base
+        kv_mask = idx < kv_len
+        k_pos = k_min + idx
+        kv_slot = (k_pos & (KV_RING_CAP - 1)) if KV_RING_CAP > 0 else k_pos
 
         k_tile = tl.load(
-            k_ptr + k_head_base + kv_offs[:, None] * k_stride_s + d[None, :],
+            k_ptr + k_head_base + kv_slot[:, None] * k_stride_s + d[None, :],
             mask=kv_mask[:, None], other=0.0,
         ).to(tl.float32)
 
@@ -148,10 +161,7 @@ def _decode_attn_gqa3_splitkv_p1(
         s1 = tl.sum(k_tile * q1[None, :], axis=1)
         s2 = tl.sum(k_tile * q2[None, :], axis=1)
 
-        if SLIDING_WINDOW > 0:
-            dist = (pos - kv_offs) & (SLIDING_WINDOW - 1)
-        else:
-            dist = pos - kv_offs
+        dist = pos - k_pos
         valid_rel = kv_mask & (dist >= 0) & (dist < REL_EXTENT)
         safe_dist = tl.where(valid_rel, dist, 0)
 
@@ -180,7 +190,7 @@ def _decode_attn_gqa3_splitkv_p1(
         l2 = l2 * a2 + tl.sum(p2, axis=0)
 
         v_tile = tl.load(
-            v_ptr + v_head_base + kv_offs[:, None] * v_stride_s + d[None, :],
+            v_ptr + v_head_base + kv_slot[:, None] * v_stride_s + d[None, :],
             mask=kv_mask[:, None], other=0.0,
         ).to(tl.float32)
 
@@ -234,6 +244,141 @@ def _decode_attn_gqa3_splitkv_p2(
     tl.store(out_ptr + head * HEAD_DIM + d, attn_out * tl.sigmoid(gate))
 
 
+@triton.jit
+def _verify_attn_gqa3_splitkv_p1(
+    q_ptr, k_ptr, v_ptr, rel_logits_ptr, pos_ptr,
+    part_out_ptr, part_m_ptr, part_l_ptr,
+    scaling_log2,
+    q_stride_h, q_stride_t,
+    k_stride_h, k_stride_s,
+    v_stride_h, v_stride_s,
+    NUM_HEADS: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    KV_RING_CAP: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+):
+    """CUDA-Graph-safe Tensor-Core Split-KV GQA-3 verify attention (pass 1).
+
+    Each CTA owns (kv_head, split_id) and loads K/V once for all 3 * Q_LEN query rows (e.g. 24 rows for M=8),
+    evaluating Q@K^T and P@V via Tensor-Core tl.dot (inspired by Strata's ink_attn_tc.cuh).
+    """
+    kv_head = tl.program_id(0)
+    split_id = tl.program_id(1)
+    d = tl.arange(0, HEAD_DIM)
+    r = tl.arange(0, Q_PAD)
+    q_valid = r < (3 * Q_LEN)
+    t_row = r // 3
+    g_row = r % 3
+    h_row = kv_head * 3 + g_row
+    LOG2E: tl.constexpr = 1.4426950408889634
+
+    q_tile = tl.load(
+        q_ptr + h_row[:, None] * q_stride_h + t_row[:, None] * q_stride_t + d[None, :],
+        mask=q_valid[:, None], other=0.0,
+    ).to(tl.bfloat16)
+
+    pos0 = tl.load(pos_ptr).to(tl.int64)
+    if SLIDING_WINDOW > 0:
+        k_min = tl.maximum(pos0 - SLIDING_WINDOW + 1, 0)
+    else:
+        k_min = tl.zeros((), dtype=tl.int64)
+    k_end = pos0 + Q_LEN
+    kv_len = k_end - k_min
+
+    total_blocks = (kv_len + BLOCK_KV - 1) // BLOCK_KV
+    blocks_per_split = (total_blocks + NUM_SPLITS - 1) // NUM_SPLITS
+    start_blk = split_id * blocks_per_split
+    end_blk = tl.minimum(start_blk + blocks_per_split, total_blocks)
+
+    m_i = tl.full((Q_PAD,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((Q_PAD,), dtype=tl.float32)
+    acc = tl.zeros((Q_PAD, HEAD_DIM), dtype=tl.float32)
+
+    k_head_base = kv_head * k_stride_h
+    v_head_base = kv_head * v_stride_h
+    kv_offs_base = tl.arange(0, BLOCK_KV)
+    rel_row_base = (t_row * NUM_HEADS + h_row) * REL_EXTENT
+
+    blk = start_blk
+    while blk < end_blk:
+        idx = blk * BLOCK_KV + kv_offs_base
+        k_pos = k_min + idx
+        kv_mask = k_pos < k_end
+        kv_slot = (k_pos & (KV_RING_CAP - 1)) if KV_RING_CAP > 0 else k_pos
+
+        k_tile = tl.load(
+            k_ptr + k_head_base + kv_slot[:, None] * k_stride_s + d[None, :],
+            mask=kv_mask[:, None], other=0.0,
+        ).to(tl.bfloat16)
+        scores = tl.dot(q_tile, tl.trans(k_tile)) * scaling_log2
+
+        dist = (pos0 + t_row[:, None]) - k_pos[None, :]
+        if SLIDING_WINDOW > 0:
+            causal_ok = q_valid[:, None] & kv_mask[None, :] & (dist >= 0) & (dist < SLIDING_WINDOW)
+        else:
+            causal_ok = q_valid[:, None] & kv_mask[None, :] & (dist >= 0)
+        valid_rel = causal_ok & (dist < REL_EXTENT)
+        safe_dist = tl.where(valid_rel, dist, 0)
+        bias = tl.load(
+            rel_logits_ptr + rel_row_base[:, None] + safe_dist,
+            mask=valid_rel, other=0.0,
+        ).to(tl.float32) * LOG2E
+        scores = tl.where(causal_ok, scores + bias, -float("inf"))
+
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.where(m_i > -float("inf"), tl.exp2(m_i - m_new), 0.0)
+        p = tl.where(causal_ok, tl.exp2(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+
+        v_tile = tl.load(
+            v_ptr + v_head_base + kv_slot[:, None] * v_stride_s + d[None, :],
+            mask=kv_mask[:, None], other=0.0,
+        ).to(tl.bfloat16)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_tile)
+        m_i = m_new
+        blk += 1
+
+    slot_idx = (t_row * NUM_HEADS + h_row) * NUM_SPLITS + split_id
+    tl.store(part_m_ptr + slot_idx, m_i, mask=q_valid)
+    tl.store(part_l_ptr + slot_idx, l_i, mask=q_valid)
+    tl.store(part_out_ptr + slot_idx[:, None] * HEAD_DIM + d[None, :], acc, mask=q_valid[:, None])
+
+
+@triton.jit
+def _verify_attn_gqa3_splitkv_p2(
+    part_out_ptr, part_m_ptr, part_l_ptr, sinks_ptr, gate_ptr, out_ptr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """Split-KV reduction + learned sink + sigmoid output gate for multi-token verify (pass 2)."""
+    row = tl.program_id(0)  # t * NUM_HEADS + head
+    d = tl.arange(0, HEAD_DIM)
+    s_offs = tl.arange(0, NUM_SPLITS)
+    base = row * NUM_SPLITS
+    LOG2E: tl.constexpr = 1.4426950408889634
+
+    m_s = tl.load(part_m_ptr + base + s_offs)
+    l_s = tl.load(part_l_ptr + base + s_offs)
+    sink_m = tl.load(sinks_ptr + row).to(tl.float32) * LOG2E
+
+    m_max = tl.maximum(sink_m, tl.max(m_s, axis=0))
+    w_s = tl.where(l_s > 0.0, tl.exp2(m_s - m_max), 0.0)
+    l_tot = tl.exp2(sink_m - m_max) + tl.sum(w_s * l_s, axis=0)
+
+    po = tl.load(part_out_ptr + (base + s_offs[:, None]) * HEAD_DIM + d[None, :])
+    acc = tl.sum(tl.where(l_s[:, None] > 0.0, w_s[:, None] * po, 0.0), axis=0)
+
+    attn_out = (acc / l_tot).to(tl.bfloat16).to(tl.float32)
+    gate = tl.load(gate_ptr + row * HEAD_DIM + d).to(tl.float32)
+    tl.store(out_ptr + row * HEAD_DIM + d, attn_out * tl.sigmoid(gate))
+
+
 def decode_attention_gated_static(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -246,6 +391,7 @@ def decode_attention_gated_static(
     num_kv_groups: int,
     rel_extent: int,
     sliding_window: int,
+    kv_ring_cap: int = 0,
     split_scratch=None,
 ) -> torch.Tensor:
     num_heads, head_dim = query.shape[1], query.shape[3]
@@ -254,6 +400,7 @@ def decode_attention_gated_static(
     sinks_flat = sinks.reshape(num_heads).contiguous()
     gate_flat = gate.reshape(num_heads, head_dim).contiguous()
     out = torch.empty((1, 1, num_heads * head_dim), device=query.device, dtype=query.dtype)
+    ring_cap = kv_ring_cap if kv_ring_cap > 0 else sliding_window
 
     if num_kv_groups == 3 and (num_heads % 3 == 0):
         num_kv_heads = num_heads // 3
@@ -277,6 +424,7 @@ def decode_attention_gated_static(
             HEAD_DIM=head_dim,
             REL_EXTENT=rel_extent,
             SLIDING_WINDOW=sliding_window,
+            KV_RING_CAP=ring_cap,
             NUM_SPLITS=num_splits,
             BLOCK_KV=block_kv,
             num_warps=4,
@@ -298,7 +446,71 @@ def decode_attention_gated_static(
         HEAD_DIM=head_dim,
         REL_EXTENT=rel_extent,
         SLIDING_WINDOW=sliding_window,
+        KV_RING_CAP=ring_cap,
         BLOCK_KV=64,
+    )
+    return out
+
+
+def verify_attention_gated_static(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    rel_logits: torch.Tensor,
+    pos_gpu: torch.Tensor,
+    sinks: torch.Tensor,
+    gate: torch.Tensor,
+    scaling: float,
+    num_kv_groups: int,
+    rel_extent: int,
+    sliding_window: int,
+    kv_ring_cap: int = 0,
+    split_scratch=None,
+) -> torch.Tensor:
+    """CUDA-Graph-safe multi-token verify attention on StaticDecodeCache (GQA-3 shared K/V + Tensor Cores)."""
+    _, num_heads, q_len, head_dim = query.shape
+    num_kv_heads = num_heads // num_kv_groups
+    ring_cap = kv_ring_cap if kv_ring_cap > 0 else sliding_window
+    rel_c = rel_logits.reshape(q_len * num_heads, rel_extent).contiguous()
+    sinks_c = sinks.reshape(q_len * num_heads).contiguous()
+    gate_c = gate.reshape(q_len * num_heads, head_dim).contiguous()
+    out = torch.empty((1, q_len, num_heads * head_dim), device=query.device, dtype=query.dtype)
+
+    num_splits = 8 if sliding_window > 0 else 16
+    block_kv = 32
+    q_pad = max(16, triton.next_power_of_2(num_kv_groups * q_len))
+    if split_scratch is not None:
+        part_out, part_m, part_l = split_scratch
+    else:
+        part_out = torch.empty((q_len * num_heads, num_splits, head_dim), dtype=torch.float32, device=query.device)
+        part_m = torch.empty((q_len * num_heads, num_splits), dtype=torch.float32, device=query.device)
+        part_l = torch.empty((q_len * num_heads, num_splits), dtype=torch.float32, device=query.device)
+
+    scaling_log2 = scaling * 1.4426950408889634
+    _verify_attn_gqa3_splitkv_p1[(num_kv_heads, num_splits)](
+        query, key, value, rel_c, pos_gpu,
+        part_out, part_m, part_l,
+        scaling_log2,
+        query.stride(1), query.stride(2),
+        key.stride(1), key.stride(2),
+        value.stride(1), value.stride(2),
+        NUM_HEADS=num_heads,
+        Q_LEN=q_len,
+        Q_PAD=q_pad,
+        HEAD_DIM=head_dim,
+        REL_EXTENT=rel_extent,
+        SLIDING_WINDOW=sliding_window,
+        KV_RING_CAP=ring_cap,
+        NUM_SPLITS=num_splits,
+        BLOCK_KV=block_kv,
+        num_warps=4,
+    )
+    _verify_attn_gqa3_splitkv_p2[(q_len * num_heads,)](
+        part_out, part_m, part_l, sinks_c, gate_c, out,
+        NUM_HEADS=num_heads,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS=num_splits,
+        num_warps=4,
     )
     return out
 
@@ -676,6 +888,7 @@ def install_fused_attention(model):
                         gated = decode_attention_gated_static(
                             q_states, k_states, v_states, rel_logits, cache.pos_gpu, sinks, gate_raw,
                             self.scaling, self.num_key_value_groups, self.rel_extent, self.sliding_window or 0,
+                            kv_ring_cap=cache.swa_ring_cap,
                             split_scratch=cache.split_scratch(self.num_heads, self.head_dim, 8),
                         )
                     else:
@@ -683,6 +896,14 @@ def install_fused_attention(model):
                             q_states, k_states, v_states, rel_logits, relative_distance, sinks, gate_raw,
                             self.scaling, self.num_key_value_groups, self.rel_extent,
                         )
+                elif isinstance(cache, StaticDecodeCache):
+                    rel_logits = rel_states @ self.relative_position_bias.proj
+                    gated = verify_attention_gated_static(
+                        q_states, k_states, v_states, rel_logits, cache.verify_pos0_gpu, sinks, gate_raw,
+                        self.scaling, self.num_key_value_groups, self.rel_extent, self.sliding_window or 0,
+                        kv_ring_cap=cache.swa_ring_cap,
+                        split_scratch=cache.verify_split_scratch(self.num_heads, self.head_dim, q_len, 8),
+                    )
                 else:
                     gated = prefill_attention_relbias(
                         q_states, k_states, v_states, rel_states, self.relative_position_bias.proj, sinks, gate_raw,
@@ -736,6 +957,7 @@ def install_fused_attention(model):
                         gated = decode_attention_gated_static(
                             q_states, k_states, v_states, rel_logits, cache.pos_gpu, sinks, gate_raw,
                             self.scaling, self.num_key_value_groups, self.rel_extent, self.sliding_window or 0,
+                            kv_ring_cap=0,
                             split_scratch=cache.split_scratch(self.num_heads, self.head_dim, 16),
                         )
                     else:
@@ -743,6 +965,14 @@ def install_fused_attention(model):
                             q_states, k_states, v_states, rel_logits, relative_distance, sinks, gate_raw,
                             self.scaling, self.num_key_value_groups, self.rel_extent,
                         )
+                elif isinstance(cache, StaticDecodeCache):
+                    rel_logits = rel_states @ self.relative_position_bias.proj
+                    gated = verify_attention_gated_static(
+                        q_states, k_states, v_states, rel_logits, cache.verify_pos0_gpu, sinks, gate_raw,
+                        self.scaling, self.num_key_value_groups, self.rel_extent, self.sliding_window or 0,
+                        kv_ring_cap=0,
+                        split_scratch=cache.verify_split_scratch(self.num_heads, self.head_dim, q_len, 16),
+                    )
                 else:
                     bkv = 64 if k_states.shape[2] >= 4096 else 32
                     nstg = 2 if bkv == 64 else 3

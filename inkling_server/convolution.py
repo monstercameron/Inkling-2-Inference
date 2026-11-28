@@ -52,14 +52,16 @@ def short_conv(x, state, weight):
 
 @triton.jit
 def _short_conv_prefill_zerocopy(
-    x_ptr, prev_ptr, weight_ptr, out_ptr,
+    x_ptr, prev_ptr, weight_ptr, out_ptr, stage_ptr,
     T, x_stride_b, x_stride_t,
     HAS_PREV: tl.constexpr,
+    WRITE_STAGE: tl.constexpr,
+    STAGE_W: tl.constexpr,
     C: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Zero-copy causal depthwise 4-tap conv directly on strided [B, T, C] + optional [B, C, 4] prev state."""
+    """Zero-copy causal depthwise 4-tap conv directly on strided [B, T, C] + optional [B, C, 4] prev state + optional verify stage."""
     b = tl.program_id(2).to(tl.int64)
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -87,6 +89,13 @@ def _short_conv_prefill_zerocopy(
 
     conv = conv.to(weight_ptr.dtype.element_ty).to(tl.float32)
     current = tl.load(x_base + t[:, None] * x_stride_t + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    if WRITE_STAGE:
+        # Fuse verify staging into the same kernel pass (saves 192 extra launches per verify step!).
+        if tl.program_id(0) == 0:
+            for j in tl.static_range(4):
+                ps = tl.load(prev_base + c * 4 + j, mask=c_ok, other=0.0).to(tl.float32)
+                tl.store(stage_ptr + c * STAGE_W + j, ps, mask=c_ok)
+        tl.store(stage_ptr + c[None, :] * STAGE_W + (4 + t[:, None]), current, mask=mask)
     out_offs = (b * T + t[:, None]) * C + c[None, :]
     tl.store(out_ptr + out_offs, (conv + current) * 0.4472135954999579, mask=mask)
 
@@ -122,16 +131,18 @@ def _dyn_short_conv_decode_kernel(
 
 @triton.jit
 def _dyn_short_conv_prefill_kernel(
-    x_ptr, prev_ptr, static_w_ptr, dyn_w_ptr, out_ptr,
+    x_ptr, prev_ptr, static_w_ptr, dyn_w_ptr, out_ptr, stage_ptr,
     T,
     HAS_PREV: tl.constexpr,
+    WRITE_STAGE: tl.constexpr,
+    STAGE_W: tl.constexpr,
     H_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     C: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Zero-copy multi-token dynamic 4-tap causal conv directly on [B, T, C] + [B, C, 4] prev state."""
+    """Zero-copy multi-token dynamic 4-tap causal conv directly on [B, T, C] + [B, C, 4] prev state + optional verify stage."""
     b = tl.program_id(2).to(tl.int64)
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -161,6 +172,12 @@ def _dyn_short_conv_prefill_kernel(
 
     offs = (b * T + t[:, None]) * C + c[None, :]
     current = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if WRITE_STAGE:
+        if tl.program_id(0) == 0:
+            for j in tl.static_range(4):
+                ps = tl.load(prev_base + c * 4 + j, mask=c_ok, other=0.0).to(tl.float32)
+                tl.store(stage_ptr + c * STAGE_W + j, ps, mask=c_ok)
+        tl.store(stage_ptr + c[None, :] * STAGE_W + (4 + t[:, None]), current, mask=mask)
     tl.store(out_ptr + offs, (conv + current) * (1.0 / 3.0), mask=mask)
 
 
@@ -177,18 +194,28 @@ def _extract_prev_and_update_conv_cache(hidden_states: torch.Tensor, cache, laye
     return prev_state
 
 
-def short_conv_prefill(x: torch.Tensor, prev_state: torch.Tensor | None, weight: torch.Tensor) -> torch.Tensor:
-    """Zero-copy causal static short conv on strided [B, T, C] with optional prev_state [B, C, 4]."""
+def short_conv_prefill(
+    x: torch.Tensor,
+    prev_state: torch.Tensor | None,
+    weight: torch.Tensor,
+    verify_stage: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-copy causal static short conv on strided [B, T, C] with optional prev_state [B, C, 4] and fused verify stage."""
     if x.stride(-1) != 1:
         x = x.contiguous()
     batch, tokens, channels = x.shape
     output = torch.empty((batch, tokens, channels), device=x.device, dtype=x.dtype)
     has_prev = prev_state is not None
     prev = prev_state.contiguous() if has_prev else x
-    block_t, block_c = 32, 128
+    write_stage = verify_stage is not None
+    stage = verify_stage if write_stage else prev
+    stage_w = int(verify_stage.shape[-1]) if write_stage else 4
+    block_t = 16 if tokens <= 16 else 32
+    block_c = 128
     _short_conv_prefill_zerocopy[(triton.cdiv(tokens, block_t), triton.cdiv(channels, block_c), batch)](
-        x, prev, weight.contiguous(), output, tokens, x.stride(0), x.stride(1),
-        HAS_PREV=has_prev, C=channels, BLOCK_T=block_t, BLOCK_C=block_c, num_warps=4,
+        x, prev, weight.contiguous(), output, stage, tokens, x.stride(0), x.stride(1),
+        HAS_PREV=has_prev, WRITE_STAGE=write_stage, STAGE_W=stage_w,
+        C=channels, BLOCK_T=block_t, BLOCK_C=block_c, num_warps=4,
     )
     return output
 
@@ -212,18 +239,24 @@ def dynamic_short_conv_prefill(
     static_weight: torch.Tensor,
     dyn_weights: torch.Tensor,
     num_heads: int,
+    verify_stage: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-copy multi-token fused dynamic short conv on x [B, T, C]."""
+    """Zero-copy multi-token fused dynamic short conv on x [B, T, C] with optional fused verify stage."""
     x = x.contiguous()
     batch, tokens, channels = x.shape
     head_dim = channels // num_heads
     output = torch.empty_like(x)
     has_prev = prev_state is not None
     prev = prev_state.contiguous() if has_prev else x
-    block_t, block_c = 32, 128
+    write_stage = verify_stage is not None
+    stage = verify_stage if write_stage else prev
+    stage_w = int(verify_stage.shape[-1]) if write_stage else 4
+    block_t = 16 if tokens <= 16 else 32
+    block_c = 128
     _dyn_short_conv_prefill_kernel[(triton.cdiv(tokens, block_t), triton.cdiv(channels, block_c), batch)](
-        x, prev, static_weight.contiguous(), dyn_weights.contiguous(), output, tokens,
-        HAS_PREV=has_prev, H_KV=num_heads, HEAD_DIM=head_dim, C=channels,
+        x, prev, static_weight.contiguous(), dyn_weights.contiguous(), output, stage, tokens,
+        HAS_PREV=has_prev, WRITE_STAGE=write_stage, STAGE_W=stage_w,
+        H_KV=num_heads, HEAD_DIM=head_dim, C=channels,
         BLOCK_T=block_t, BLOCK_C=block_c, num_warps=4,
     )
     return output
@@ -248,6 +281,10 @@ def install_short_convolutions(model):
                     state = cache.get_conv_state(index, state_idx=self.conv_idx)
                     if state is not None and state.shape[-1] == 4 and state.is_contiguous():
                         return short_conv(hidden_states, state, self.conv1d.weight)
+                if cache is not None and hasattr(cache, "get_verify_conv_stage"):
+                    prev_state = cache.get_conv_state(index, state_idx=self.conv_idx)
+                    stage = cache.get_verify_conv_stage(index, self.conv_idx, hidden_states.shape[1])
+                    return short_conv_prefill(hidden_states, prev_state, weight, verify_stage=stage)
                 prev_state = _extract_prev_and_update_conv_cache(
                     hidden_states, cache, index, self.conv_idx, self.conv_kernel_size
                 )
@@ -274,6 +311,12 @@ def install_short_convolutions(model):
                         return dynamic_short_conv_decode(
                             hidden_states, state, self.static_weight, dyn_weights, self.num_heads
                         )
+                if cache is not None and hasattr(cache, "get_verify_conv_stage"):
+                    prev_state = cache.get_conv_state(index, state_idx=self.conv_idx)
+                    stage = cache.get_verify_conv_stage(index, self.conv_idx, hidden_states.shape[1])
+                    return dynamic_short_conv_prefill(
+                        hidden_states, prev_state, self.static_weight, dyn_weights, self.num_heads, verify_stage=stage
+                    )
                 prev_state = _extract_prev_and_update_conv_cache(
                     hidden_states, cache, index, self.conv_idx, self.conv_kernel_size
                 )

@@ -366,6 +366,8 @@ def _nvfp4_gate_up_batched_kernel(
     token_slot = tl.program_id(1)
     token = token_slot // TOP_K
     expert = tl.load(idx_ptr + token_slot).to(tl.int64)
+    if expert < 0:
+        return
     factor = tl.load(factor_ptr + expert).to(tl.float32)
 
     rows = row_block * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -423,22 +425,23 @@ def _nvfp4_down_reduce_batched_kernel(
         token_slot = tok_slot_base + slot
         expert = tl.load(idx_ptr + token_slot).to(tl.int64)
         rw = tl.load(rw_ptr + token_slot).to(tl.float32)
-        factor = tl.load(factor_ptr + expert).to(tl.float32)
-        w_base = w_ptr + expert * H * half_i
-        s_base = s_ptr + expert * S_STRIDE
-        act_slot_base = token_slot * I
-        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for k0 in range(0, I, BLOCK_K):
-            a_raw = tl.load(act_ptr + act_slot_base + k0 + pos_a)
-            a_ev, a_od = tl.split(tl.reshape(a_raw, (BLOCK_K // 2, 2)))
-            a_ev = a_ev.to(tl.float32)
-            a_od = a_od.to(tl.float32)
-            sc_cols = (k0 // 16) + pos_s
-            s2 = _f16x2_scales(s_base, rows, sc_cols, C_TILES, BLOCK_N, BLOCK_K)
-            b = tl.load(w_base + rows[:, None] * half_i + (k0 // 2) + pos_b[None, :]).to(tl.uint32)
-            lo, hi = _e2m1x2_scaled_f16(b, s2)
-            acc += tl.sum(lo.to(tl.float32) * a_ev[None, :] + hi.to(tl.float32) * a_od[None, :], axis=1)
-        total += (acc * factor).to(tl.bfloat16).to(tl.float32) * rw
+        if expert >= 0:
+            factor = tl.load(factor_ptr + expert).to(tl.float32)
+            w_base = w_ptr + expert * H * half_i
+            s_base = s_ptr + expert * S_STRIDE
+            act_slot_base = token_slot * I
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for k0 in range(0, I, BLOCK_K):
+                a_raw = tl.load(act_ptr + act_slot_base + k0 + pos_a)
+                a_ev, a_od = tl.split(tl.reshape(a_raw, (BLOCK_K // 2, 2)))
+                a_ev = a_ev.to(tl.float32)
+                a_od = a_od.to(tl.float32)
+                sc_cols = (k0 // 16) + pos_s
+                s2 = _f16x2_scales(s_base, rows, sc_cols, C_TILES, BLOCK_N, BLOCK_K)
+                b = tl.load(w_base + rows[:, None] * half_i + (k0 // 2) + pos_b[None, :]).to(tl.uint32)
+                lo, hi = _e2m1x2_scaled_f16(b, s2)
+                acc += tl.sum(lo.to(tl.float32) * a_ev[None, :] + hi.to(tl.float32) * a_od[None, :], axis=1)
+            total += (acc * factor).to(tl.bfloat16).to(tl.float32) * rw
     tl.store(out_ptr + token * H + rows, total)
 
 
@@ -453,6 +456,8 @@ def _mxfp8_gate_up_batched_kernel(
     token_slot = tl.program_id(1)
     token = token_slot // TOP_K
     expert = tl.load(idx_ptr + token_slot).to(tl.int64)
+    if expert < 0:
+        return
 
     rows = row_block * BLOCK_N + tl.arange(0, BLOCK_N)
     pos = tl.arange(0, 256)  # 256 FP8 elements = 8 UE8M0 blocks of 32
@@ -499,19 +504,20 @@ def _mxfp8_down_reduce_batched_kernel(
         token_slot = tok_slot_base + slot
         expert = tl.load(idx_ptr + token_slot).to(tl.int64)
         rw = tl.load(rw_ptr + token_slot).to(tl.float32)
-        w_expert_base = expert * H * I
-        s_expert_base = expert * S_STRIDE
-        act_slot_base = token_slot * I
-        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for k_blk in range(0, I // 128):
-            a_base = k_blk * 128
-            av = tl.load(act_ptr + act_slot_base + a_base + pos).to(tl.float32)
-            sc_cols = k_blk * 4 + tl.arange(0, 4)
-            s_u8 = tl.load(s_ptr + s_expert_base + _swizzle_32_4_4_offset(rows[:, None], sc_cols[None, :], C_TILES)).to(tl.uint32)
-            sc = tl.reshape(tl.broadcast_to((s_u8 << 23).to(tl.float32, bitcast=True)[:, :, None], (BLOCK_N, 4, 32)), (BLOCK_N, 128))
-            w = tl.load(w_ptr + w_expert_base + rows[:, None] * I + a_base + pos[None, :]).to(tl.float32)
-            acc += tl.sum(w * sc * av[None, :], axis=1)
-        total += acc.to(tl.bfloat16).to(tl.float32) * rw
+        if expert >= 0:
+            w_expert_base = expert * H * I
+            s_expert_base = expert * S_STRIDE
+            act_slot_base = token_slot * I
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for k_blk in range(0, I // 128):
+                a_base = k_blk * 128
+                av = tl.load(act_ptr + act_slot_base + a_base + pos).to(tl.float32)
+                sc_cols = k_blk * 4 + tl.arange(0, 4)
+                s_u8 = tl.load(s_ptr + s_expert_base + _swizzle_32_4_4_offset(rows[:, None], sc_cols[None, :], C_TILES)).to(tl.uint32)
+                sc = tl.reshape(tl.broadcast_to((s_u8 << 23).to(tl.float32, bitcast=True)[:, :, None], (BLOCK_N, 4, 32)), (BLOCK_N, 128))
+                w = tl.load(w_ptr + w_expert_base + rows[:, None] * I + a_base + pos[None, :]).to(tl.float32)
+                acc += tl.sum(w * sc * av[None, :], axis=1)
+            total += acc.to(tl.bfloat16).to(tl.float32) * rw
     tl.store(out_ptr + token * H + rows, total)
 
 
@@ -534,8 +540,10 @@ def _routing_count_kernel(idx_ptr, counts_ptr, N, BLOCK: tl.constexpr):
     """Histogram routed expert ids in parallel (replaces slow 64-bit stable argsort)."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
-    vals = tl.load(idx_ptr + offs, mask=mask, other=0)
-    tl.atomic_add(counts_ptr + vals, 1, mask=mask)
+    vals = tl.load(idx_ptr + offs, mask=mask, other=-1)
+    valid = mask & (vals >= 0)
+    safe_vals = tl.where(valid, vals, 0)
+    tl.atomic_add(counts_ptr + safe_vals, 1, mask=valid)
 
 
 @triton.jit
@@ -560,9 +568,11 @@ def _routing_scatter_kernel(idx_ptr, write_pos_ptr, order_ptr, N, BLOCK: tl.cons
     """Scatter flat slot indices into contiguous per-expert buckets."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
-    vals = tl.load(idx_ptr + offs, mask=mask, other=0)
-    pos = tl.atomic_add(write_pos_ptr + vals, 1, mask=mask)
-    tl.store(order_ptr + pos, offs.to(tl.int32), mask=mask)
+    vals = tl.load(idx_ptr + offs, mask=mask, other=-1)
+    valid = mask & (vals >= 0)
+    safe_vals = tl.where(valid, vals, 0)
+    pos = tl.atomic_add(write_pos_ptr + safe_vals, 1, mask=valid)
+    tl.store(order_ptr + pos, offs.to(tl.int32), mask=valid)
 
 
 @triton.jit
@@ -798,21 +808,24 @@ def _mxfp8_grouped_dot_scaled_kernel(
 
 @triton.jit
 def _combine_slots_kernel(slots_ptr, rw_ptr, out_ptr, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr):
-    """out[t] = sum_k rw[t, k] * slot_out[t, k] in FP32 (deterministic gather, no atomics)."""
+    """out[t] = sum_k rw[t, k] * slot_out[t, k] in FP32 (deterministic gather, skips dropped 0-weight slots)."""
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < H
     total = tl.zeros((BLOCK,), dtype=tl.float32)
     for k in range(TOP_K):
         weight = tl.load(rw_ptr + tok * TOP_K + k).to(tl.float32)
-        total += weight * tl.load(slots_ptr + (tok * TOP_K + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
+        if weight != 0.0:
+            total += weight * tl.load(slots_ptr + (tok * TOP_K + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(out_ptr + tok * H + cols, total, mask=mask)
 
 
 def _nvfp4_grouped_config(num_slots: int, num_experts: int, hidden_dim: int, intermediate_dim: int):
     """Tile shape (BM, BN, BK_w13, BK_w2, warps, stages) tuned on RTX Spark N1X (sm_121) for W4A4 tl.dot_scaled."""
     avg = num_slots / max(num_experts, 1)
-    if avg <= 32:
+    if num_slots <= 128:
+        bm, bn, warps, stages = 32, 64, 4, 2
+    elif avg <= 32:
         bm, bn, warps, stages = 32, 128, 4, 2
     elif avg <= 128:
         bm, bn, warps, stages = 64, 128, 4, 2
@@ -827,7 +840,9 @@ def _nvfp4_grouped_config(num_slots: int, num_experts: int, hidden_dim: int, int
 def _mxfp8_grouped_config(num_slots: int, num_experts: int, hidden_dim: int, intermediate_dim: int):
     """Tile shape (BM, BN, BK, warps, stages) tuned on RTX Spark N1X (sm_121) for W8A8 tl.dot_scaled."""
     avg = num_slots / max(num_experts, 1)
-    if avg <= 32:
+    if num_slots <= 128:
+        bm, bn, warps, stages = 32, 64, 4, 2
+    elif avg <= 32:
         bm, bn, warps, stages = 32, 128, 4, 2
     elif avg <= 128:
         bm, bn, warps, stages = 64, 128, 4, 2
@@ -854,8 +869,8 @@ def _routing_tiles(indices: torch.Tensor, num_experts: int, block_m: int):
     _routing_count_kernel[grid_n](flat, counts, n, BLOCK=1024, num_warps=4)
     _routing_prefix_kernel[(1,)](counts, seg_start, seg_end, write_pos, tile_cum, E=num_experts, E_PAD=e_pad, BLOCK_M=block_m, num_warps=4)
     _routing_scatter_kernel[grid_n](flat, write_pos, order, n, BLOCK=1024, num_warps=4)
-    # sum(ceil(count / B)) <= ceil(slots / B) + E, so this grid always covers every tile.
-    max_tiles = triton.cdiv(n, block_m) + num_experts
+    # sum(ceil(count / B)) <= min(n, ceil(slots / B) + E), halving wasted empty CTAs for small M (e.g. M=8 verify).
+    max_tiles = min(n, triton.cdiv(n, block_m) + num_experts)
     return order, tile_cum, seg_start, seg_end, max_tiles
 
 

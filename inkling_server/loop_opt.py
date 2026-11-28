@@ -1,6 +1,7 @@
 """Fused Inkling 2 decoder layers, preallocated block-residual stack, and router top-k kernel."""
 
 import copy
+import os
 import types
 
 import torch
@@ -20,6 +21,24 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 )
 
 from .norms import rms_norm
+
+# Opt-in late-layer expert tail-skipping presets inspired by Strata (OFF by default for exact lossless output).
+# - "turbo": visits 30..41 (Core Pass 2), drop ranks 7..8 when share <= 0.08, no renorm (~99.1% exact token match).
+# - "turbo-max": visits 0..47 (all visits), drop ranks 6..8 when share <= 0.08, renorm kept weights (~16% fewer reads).
+_TAIL_SKIP_PRESETS = {
+    "off": None,
+    "0": None,
+    "": None,
+    "turbo": {"first_rank": 6, "thr": 0.08, "renorm": False, "visits": frozenset(range(30, 42))},
+    "turbo-max": {"first_rank": 5, "thr": 0.08, "renorm": True, "visits": frozenset(range(0, 48))},
+    "turbo_max": {"first_rank": 5, "thr": 0.08, "renorm": True, "visits": frozenset(range(0, 48))},
+}
+
+
+def get_tail_skip_config(mode: str | None = None) -> dict | None:
+    """Resolve opt-in tail-skip preset from explicit mode or INKLING_TURBO env var (off by default)."""
+    raw = (os.environ.get("INKLING_TURBO", "off") if mode is None else mode).strip().lower()
+    return _TAIL_SKIP_PRESETS.get(raw)
 
 
 @triton.jit
@@ -45,10 +64,13 @@ def fused_add(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch
 def _router_sigmoid_topk8_kernel(
     logits_ptr, bias_ptr, weights_ptr, indices_ptr,
     route_scale,
+    tail_thr,
     E: tl.constexpr,
     E_PAD: tl.constexpr,
+    TAIL_FIRST_RANK: tl.constexpr,
+    TAIL_RENORM: tl.constexpr,
 ):
-    """Fused sigmoid + bias + top-8 selection + L1 normalize * route_scale (1 launch vs 7)."""
+    """Fused sigmoid + bias + top-8 selection + L1 normalize * route_scale (with optional opt-in tail-skip)."""
     tok = tl.program_id(0).to(tl.int64)
     e = tl.arange(0, E_PAD)
     valid = e < E
@@ -58,10 +80,6 @@ def _router_sigmoid_topk8_kernel(
     key = tl.where(valid, scores + bias, -float("inf"))
 
     # Iterative argmax for top-8 over 128 elements (8 register reductions, zero global memory traffic).
-    w_sum = tl.zeros((), dtype=tl.float32)
-    # Store selected raw scores in temporary registers by writing directly after normalization?
-    # Keep 2 passes over 8 slots using local buffer or write unnormalized then scale; since TOP_K=8,
-    # unroll into 8 scalar registers!
     i0 = tl.argmax(key, axis=0)
     w0 = tl.sum(tl.where(e == i0, scores, 0.0), axis=0)
     key = tl.where(e == i0, -float("inf"), key)
@@ -94,6 +112,22 @@ def _router_sigmoid_topk8_kernel(
     w7 = tl.sum(tl.where(e == i7, scores, 0.0), axis=0)
 
     w_sum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + 1.0e-20
+    if TAIL_FIRST_RANK < 8:
+        inv_share = 1.0 / w_sum
+        if TAIL_FIRST_RANK <= 5:
+            drop5 = (w5 * inv_share) <= tail_thr
+            i5 = tl.where(drop5, -1, i5)
+            w5 = tl.where(drop5, 0.0, w5)
+        if TAIL_FIRST_RANK <= 6:
+            drop6 = (w6 * inv_share) <= tail_thr
+            i6 = tl.where(drop6, -1, i6)
+            w6 = tl.where(drop6, 0.0, w6)
+        drop7 = (w7 * inv_share) <= tail_thr
+        i7 = tl.where(drop7, -1, i7)
+        w7 = tl.where(drop7, 0.0, w7)
+        if TAIL_RENORM:
+            w_sum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + 1.0e-20
+
     inv = route_scale / w_sum
 
     base = tok * 8
@@ -117,6 +151,12 @@ def _router_sigmoid_topk8_kernel(
 
 
 def _install_fused_router(model):
+    tail_cfg = get_tail_skip_config()
+    text = getattr(model, "model", None)
+    if text is not None:
+        text._active_visit = -1
+        text._tail_skip_cfg = tail_cfg
+
     for module in model.modules():
         if not isinstance(module, Inkling2LoopTopKRouter):
             continue
@@ -125,7 +165,7 @@ def _install_fused_router(model):
             if module.top_k != 8 or not isinstance(module.score_fn, torch.nn.Sigmoid):
                 continue
 
-        def router_forward(self, hidden_states: torch.Tensor):
+        def router_forward(self, hidden_states: torch.Tensor, _text=text):
             flat = hidden_states.reshape(-1, self.hidden_dim)
             if flat.dtype != torch.float32:
                 flat = flat.float()
@@ -133,10 +173,23 @@ def _install_fused_router(model):
             n = logits.shape[0]
             weights = torch.empty((n, 8), device=logits.device, dtype=torch.float32)
             indices = torch.empty((n, 8), device=logits.device, dtype=torch.long)
+            cfg = getattr(_text, "_tail_skip_cfg", None) if _text is not None else None
+            visit = getattr(_text, "_active_visit", -1) if _text is not None else -1
+            if cfg is not None and visit in cfg["visits"]:
+                first_rank = cfg["first_rank"]
+                tail_thr = float(cfg["thr"])
+                tail_renorm = bool(cfg["renorm"])
+            else:
+                first_rank = 8
+                tail_thr = 0.0
+                tail_renorm = False
             _router_sigmoid_topk8_kernel[(n,)](
                 logits, self.e_score_correction_bias, weights, indices,
                 float(self.routed_scaling_factor),
+                tail_thr,
                 E=self.num_experts, E_PAD=triton.next_power_of_2(self.num_experts),
+                TAIL_FIRST_RANK=first_rank,
+                TAIL_RENORM=tail_renorm,
                 num_warps=4,
             )
             return logits, weights, indices
@@ -404,8 +457,24 @@ def _install_fast_text_forward(model):
         block_buf = torch.empty((1, q_len, max_blocks, hidden_states.shape[-1]), dtype=dtype, device=hidden_states.device)
         n_blocks = 0
 
+        # Optional DFlash 2 target hidden-state capture (e.g. visits [5, 23, 41, 48]) without slow output_hidden_states.
+        dflash_taps = kwargs.pop("_dflash_taps", None)
+        dflash_tap_visits = kwargs.pop("_dflash_tap_visits", (5, 23, 41, 48))
+        dflash_tap_tail = kwargs.pop("_dflash_tap_tail", None)
+        tap_map = {v: i for i, v in enumerate(dflash_tap_visits[:-1])} if dflash_taps is not None else None
+        visit = 0
+
+        def _record_tap(v: int, hs: torch.Tensor):
+            if tap_map is None:
+                return
+            slot = tap_map.get(v)
+            if slot is not None:
+                dflash_taps[slot] = (hs[:, -dflash_tap_tail:, :] if dflash_tap_tail else hs).detach()
+
         # Pre-loop layers
         for decoder_layer in self.layers[:loop_start]:
+            _record_tap(visit, hidden_states)
+            self._active_visit = visit
             rel = rel_sliding if decoder_layer.attention_type == "sliding_attention" else rel_full
             new_hidden_states = decoder_layer(
                 hidden_states, block_buf[:, :, :n_blocks, :],
@@ -417,6 +486,7 @@ def _install_fast_text_forward(model):
                 # decoder_layer already wrote block_residual into block_buf[:, :, n_blocks, :]
                 n_blocks += 1
             hidden_states = new_hidden_states
+            visit += 1
 
         pre_loop_hidden_states = hidden_states
         num_pre_loop_blocks = n_blocks
@@ -429,6 +499,8 @@ def _install_fast_text_forward(model):
 
         # First pass over loop layers
         for idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
+            _record_tap(visit, hidden_states)
+            self._active_visit = visit
             rel = rel_sliding if decoder_layer.attention_type == "sliding_attention" else rel_full
             new_hidden_states = decoder_layer(
                 hidden_states, block_buf[:, :, :n_blocks, :],
@@ -440,6 +512,7 @@ def _install_fast_text_forward(model):
             if decoder_layer.is_block_boundary:
                 n_blocks += 1
             hidden_states = new_hidden_states
+            visit += 1
 
         # Remaining passes restart from pre-loop state and read messages from previous pass's blocks.
         prev_block_buf = None
@@ -455,6 +528,8 @@ def _install_fast_text_forward(model):
 
             cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
             for loop_layer_idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
+                _record_tap(visit, hidden_states)
+                self._active_visit = visit
                 messages = self.message_input(prev_block_buf, previous_hidden_states, loop_layer_idx)
                 rel = rel_sliding if decoder_layer.attention_type == "sliding_attention" else rel_full
                 new_hidden_states = decoder_layer(
@@ -467,9 +542,12 @@ def _install_fast_text_forward(model):
                 if decoder_layer.is_block_boundary:
                     n_blocks += 1
                 hidden_states = new_hidden_states
+                visit += 1
 
         # Post-loop layers
         for decoder_layer in self.layers[loop_end:]:
+            _record_tap(visit, hidden_states)
+            self._active_visit = visit
             rel = rel_sliding if decoder_layer.attention_type == "sliding_attention" else rel_full
             new_hidden_states = decoder_layer(
                 hidden_states, block_buf[:, :, :n_blocks, :],
@@ -480,9 +558,13 @@ def _install_fast_text_forward(model):
             if decoder_layer.is_block_boundary:
                 n_blocks += 1
             hidden_states = new_hidden_states
+            visit += 1
 
+        self._active_visit = -1
         hidden_states = self.final_input(block_buf[:, :, :n_blocks, :], hidden_states)[0]
         hidden_states = _norm_to(self.norm, hidden_states, dtype)
+        if dflash_taps is not None:
+            dflash_taps[-1] = (hidden_states[:, -dflash_tap_tail:, :] if dflash_tap_tail else hidden_states).detach()
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     text.forward = types.MethodType(fast_forward, text)

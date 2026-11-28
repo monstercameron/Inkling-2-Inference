@@ -16,6 +16,7 @@ from transformers import AutoProcessor
 
 from .attention import install_fused_attention
 from .cuda_graph import StaticDecodeRunner
+from .dflash2 import DFlash2Drafter, resolve_dflash2_path, verify_speculative_block
 from .experts import install_quantized_experts
 from .errors import ModelLoadCancelled
 from .convolution import install_short_convolutions
@@ -132,6 +133,7 @@ class InklingEngine:
         self._active_image_cache = None
         self._compaction_depth = 0
         self._decode_runner = None
+        self._dflash2: DFlash2Drafter | None = None
         self._sampler: FastTokenSampler | None = None
         self._special_tokens_cache: tuple[int, int, int, int, int, frozenset[int]] | None = None
 
@@ -197,6 +199,28 @@ class InklingEngine:
                 report("Capturing CUDA graph", 0.99)
                 with torch.inference_mode():
                     self._decode_runner.warmup(self.settings.context_length)
+                    # Optional DFlash 2 block-diffusion speculative drafter (auto-detected if present).
+                    df_paths = resolve_dflash2_path(self.settings.model_path)
+                    if df_paths is not None:
+                        try:
+                            report("Loading DFlash 2 drafter", 0.99)
+                            drafter = DFlash2Drafter.from_pretrained(df_paths[0], df_paths[1], device="cuda", dtype=torch.bfloat16)
+                            self._decode_runner.enable_verify(
+                                block_size=drafter.cfg.block_size,
+                                tap_visits=drafter.cfg.target_layer_ids,
+                            )
+                            # Warm up DFlash 2 draft + ingest CUDA Graphs so first request has zero JIT stall.
+                            drafter.reset()
+                            drafter.draft_block(
+                                0, 8, self.model.model.embed_tokens, self.model.lm_head.weight,
+                                temperature=0.0, valid_vocab_size=int(self.model.config.vocab_size),
+                            )
+                            if self._decode_runner.verify_taps_gpu is not None:
+                                drafter.ingest_step(self._decode_runner.verify_taps_gpu, start_pos=0, num_valid=1)
+                            drafter.reset()
+                            self._dflash2 = drafter
+                        except Exception:
+                            self._dflash2 = None
                     # Pre-compile Triton prefill kernels across all MoE tile sizes (BM=32/64/128) & attention tiles.
                     for warm_len in (16, 65):
                         warm_ids = torch.zeros((1, warm_len), dtype=torch.long, device="cuda")
@@ -331,6 +355,7 @@ class InklingEngine:
         if self._decode_runner is not None:
             self._decode_runner.clear()
             self._decode_runner = None
+        self._dflash2 = None
         self._sampler = None
         self._special_tokens_cache = None
         self.model = None
@@ -510,6 +535,19 @@ class InklingEngine:
         # Adaptive prefill chunk size: 4096 maximizes native NVFP4/MXFP8 Tensor-Core MoE throughput
         # while keeping peak scratch memory well within budget across long contexts.
         prefill_chunk = 4096 if prompt_count <= 32768 else 2048
+        use_spec = (
+            self._decode_runner is not None
+            and self._dflash2 is not None
+            and self._decode_runner.has_verify_graph
+            and tokens.is_cuda
+            and json_schema is None
+            and limit > 2
+        )
+        if use_spec:
+            self._dflash2.reset()
+            spec_tap_visits = self._dflash2.cfg.target_layer_ids
+            spec_win = self._dflash2.cfg.sliding_window
+            spec_tap_min_pos = max(0, prompt_count - spec_win)
         prefill_started = time.perf_counter()
         output = None
         for start in range(0, prompt_count, prefill_chunk):
@@ -517,14 +555,28 @@ class InklingEngine:
                 return {"finish_reason": "stop", "usage": {"prompt_tokens": prompt_count,
                         "completion_tokens": 0, "total_tokens": prompt_count}}
             end = min(start + prefill_chunk, prompt_count)
+            tap_kwargs = {}
+            chunk_taps = None
+            if use_spec and end > spec_tap_min_pos:
+                chunk_taps = [None] * len(spec_tap_visits)
+                tap_tail = min(end - start, end - spec_tap_min_pos)
+                tap_kwargs = {
+                    "_dflash_taps": chunk_taps,
+                    "_dflash_tap_visits": spec_tap_visits,
+                    "_dflash_tap_tail": tap_tail,
+                }
             if image_embeds is not None:
-                output = self.model(inputs_embeds=image_embeds[:, start:end], cache=cache, use_cache=True, logits_to_keep=1)
+                output = self.model(inputs_embeds=image_embeds[:, start:end], cache=cache, use_cache=True, logits_to_keep=1, **tap_kwargs)
             else:
-                output = self.model(input_ids=tokens[:, start:end], cache=cache, use_cache=True, logits_to_keep=1)
+                output = self.model(input_ids=tokens[:, start:end], cache=cache, use_cache=True, logits_to_keep=1, **tap_kwargs)
             cache = output.past_key_values
+            if chunk_taps is not None and chunk_taps[0] is not None:
+                ingest_start = end - int(chunk_taps[0].shape[1])
+                self._dflash2.ingest_context(chunk_taps, start_pos=ingest_start)
         prefill_seconds = time.perf_counter() - prefill_started
         del image_embeds
         use_graph = self._decode_runner is not None and cache is not None and tokens.is_cuda
+        use_spec = use_spec and use_graph and (self._dflash2.ctx_hi == prompt_count)
         graph_prepared = False
         generated = []
         enforcer = None
@@ -556,47 +608,11 @@ class InklingEngine:
             rng = torch.Generator(device=tokens.device).manual_seed(options["seed"])
         decode_masks = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
         next_logits = None
-        for _ in range(limit):
-            if cancel.is_set():
-                finish_reason = "stop"
-                break
-            logits = next_logits[0, -1] if next_logits is not None else output.logits[0, -1]
-            if json_schema is not None and channel == "text":
-                logits_f = logits.float()
-                if enforcer is None:
-                    if self._json_tokenizer_data is None:
-                        self._json_tokenizer_data = build_tokenizer_data(self.tokenizer)
-                    enforcer = make_enforcer(self._json_tokenizer_data, json_schema)
-                allowed = enforcer.get_allowed_tokens(generated).allowed_tokens
-                allowed = [int(token_id) for token_id in allowed if 0 <= int(token_id) < logits_f.numel()]
-                if eos in allowed:
-                    allowed.append(end_message)
-                if not allowed:
-                    raise ValueError("No valid next token is available for the requested JSON schema.")
-                indices = torch.tensor(allowed, device=logits_f.device, dtype=torch.long)
-                restricted = torch.full_like(logits_f, -torch.inf)
-                restricted[indices] = logits_f[indices]
-                logits = restricted
-            token = sampler.sample(logits, temperature, top_p, rng)
-            output_count += 1
-            response_tokens.append(token)
-            if first_token_time is None:
-                first_token_time = time.perf_counter() - started
-            if token == eos:
-                flush_thinking()
-                flush_text()
-                finish_reason = "stop"
-                break
+        spec_steps = 0
+        spec_accepted_total = 0
 
-            is_json_end = (token == end_message and channel == "text" and json_schema is not None)
-            # Async GPU/CPU pipelining: once the static cache is ready (tokens 2+), enqueue the next
-            # CUDA Graph replay BEFORE running CPU BPE decoding and SSE emission so GPU work overlaps
-            # 100% with Python string/queue overhead. On token 1, emit first so TTFT excludes prepare().
-            launched_next = False
-            if use_graph and graph_prepared and not is_json_end and output_count < limit and not cancel.is_set():
-                next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
-                launched_next = True
-
+        def _emit_token_body(token: int) -> bool:
+            nonlocal channel, finish_reason
             if token == thinking:
                 channel = "thinking"
             elif token == text_marker:
@@ -608,7 +624,7 @@ class InklingEngine:
                     flush_text()
                     if json_schema is not None:
                         finish_reason = "stop"
-                        break
+                        return True
                 channel = None
             elif token not in all_special and channel == "thinking":
                 chunk, _ = thinking_decoder.push(token)
@@ -621,20 +637,150 @@ class InklingEngine:
                     emit(chunk)
                 if hit_stop:
                     finish_reason = "stop"
+                    return True
+            return False
+
+        if use_spec:
+            # First token from prefill logits
+            first_token = sampler.sample(output.logits[0, -1], temperature, top_p, rng)
+            output_count += 1
+            response_tokens.append(first_token)
+            first_token_time = time.perf_counter() - started
+            stopped_spec = False
+            if first_token == eos:
+                flush_thinking()
+                flush_text()
+                finish_reason = "stop"
+                stopped_spec = True
+            else:
+                stopped_spec = _emit_token_body(first_token)
+
+            if not stopped_spec and output_count < limit and not cancel.is_set():
+                self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
+                cache = None
+                graph_prepared = True
+                pos = prompt_count
+                cur_token = first_token
+                embed_fn = self.model.model.embed_tokens
+                lm_w = self.model.lm_head.weight
+                valid_vocab = int(self.model.config.vocab_size)
+                b_size = self._dflash2.cfg.block_size
+
+                while output_count < limit and not cancel.is_set():
+                    rem = limit - output_count
+                    if rem <= 1 or pos + b_size > self.settings.context_length:
+                        lg = self._decode_runner.step(cur_token, pos, self.settings.context_length)
+                        nt = sampler.sample(lg[0, -1], temperature, top_p, rng)
+                        output_count += 1
+                        response_tokens.append(nt)
+                        if nt == eos:
+                            flush_thinking()
+                            flush_text()
+                            finish_reason = "stop"
+                            break
+                        if _emit_token_body(nt):
+                            break
+                        pos += 1
+                        cur_token = nt
+                        continue
+
+                    draft_toks, draft_cands, draft_probs = self._dflash2.draft_block(
+                        cur_token, pos, embed_fn, lm_w,
+                        temperature=temperature, valid_vocab_size=valid_vocab, generator=rng,
+                    )
+                    v_logits, v_taps = self._decode_runner.verify_step(
+                        draft_toks, pos, self.settings.context_length, anchor_token=cur_token,
+                    )
+                    accepted, bonus = verify_speculative_block(
+                        draft_toks, v_logits[0],
+                        temperature=temperature, top_p=top_p,
+                        draft_candidates=draft_cands, draft_probs=draft_probs, generator=rng,
+                    )
+                    produced = accepted + 1
+                    spec_steps += 1
+                    spec_accepted_total += produced
+                    self._decode_runner.cache.commit_verify(produced)
+                    self._dflash2.ingest_step(v_taps, start_pos=pos, num_valid=produced)
+
+                    new_tokens = (draft_toks[:accepted].tolist() if accepted > 0 else []) + [bonus]
+                    hit_end = False
+                    for nt in new_tokens:
+                        if output_count >= limit or cancel.is_set():
+                            if cancel.is_set():
+                                finish_reason = "stop"
+                            hit_end = True
+                            break
+                        output_count += 1
+                        response_tokens.append(nt)
+                        if nt == eos:
+                            flush_thinking()
+                            flush_text()
+                            finish_reason = "stop"
+                            hit_end = True
+                            break
+                        if _emit_token_body(nt):
+                            hit_end = True
+                            break
+                    if hit_end:
+                        break
+                    pos += produced
+                    cur_token = bonus
+            elif cancel.is_set():
+                finish_reason = "stop"
+        else:
+            for _ in range(limit):
+                if cancel.is_set():
+                    finish_reason = "stop"
+                    break
+                logits = next_logits[0, -1] if next_logits is not None else output.logits[0, -1]
+                if json_schema is not None and channel == "text":
+                    logits_f = logits.float()
+                    if enforcer is None:
+                        if self._json_tokenizer_data is None:
+                            self._json_tokenizer_data = build_tokenizer_data(self.tokenizer)
+                        enforcer = make_enforcer(self._json_tokenizer_data, json_schema)
+                    allowed = enforcer.get_allowed_tokens(generated).allowed_tokens
+                    allowed = [int(token_id) for token_id in allowed if 0 <= int(token_id) < logits_f.numel()]
+                    if eos in allowed:
+                        allowed.append(end_message)
+                    if not allowed:
+                        raise ValueError("No valid next token is available for the requested JSON schema.")
+                    indices = torch.tensor(allowed, device=logits_f.device, dtype=torch.long)
+                    restricted = torch.full_like(logits_f, -torch.inf)
+                    restricted[indices] = logits_f[indices]
+                    logits = restricted
+                token = sampler.sample(logits, temperature, top_p, rng)
+                output_count += 1
+                response_tokens.append(token)
+                if first_token_time is None:
+                    first_token_time = time.perf_counter() - started
+                if token == eos:
+                    flush_thinking()
+                    flush_text()
+                    finish_reason = "stop"
                     break
 
-            if not launched_next and output_count < limit and not cancel.is_set():
-                if use_graph:
-                    if not graph_prepared:
-                        self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
-                        cache = None
-                        graph_prepared = True
+                is_json_end = (token == end_message and channel == "text" and json_schema is not None)
+                launched_next = False
+                if use_graph and graph_prepared and not is_json_end and output_count < limit and not cancel.is_set():
                     next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
-                else:
-                    current = torch.tensor([[token]], device="cuda", dtype=torch.long)
-                    output = self.model(input_ids=current, attention_mask=decode_masks, cache=cache, use_cache=True, logits_to_keep=1)
-                    cache = output.past_key_values
-                    next_logits = None
+                    launched_next = True
+
+                if _emit_token_body(token):
+                    break
+
+                if not launched_next and output_count < limit and not cancel.is_set():
+                    if use_graph:
+                        if not graph_prepared:
+                            self._decode_runner.prepare(cache, prompt_count, self.settings.context_length)
+                            cache = None
+                            graph_prepared = True
+                        next_logits = self._decode_runner.step(token, prompt_count + output_count - 1, self.settings.context_length)
+                    else:
+                        current = torch.tensor([[token]], device="cuda", dtype=torch.long)
+                        output = self.model(input_ids=current, attention_mask=decode_masks, cache=cache, use_cache=True, logits_to_keep=1)
+                        cache = output.past_key_values
+                        next_logits = None
         flush_thinking()
         flush_text()
         calls = []
@@ -662,6 +808,15 @@ class InklingEngine:
             "tokens_per_second": round(decode_tokens / decode_seconds, 2) if decode_tokens and decode_seconds > 0 else None,
             "overall_tokens_per_second": round(output_count / elapsed, 2) if elapsed else None,
             "context_compaction": compacted,
+            "speculative": (
+                {
+                    "engine": "dflash2",
+                    "steps": spec_steps,
+                    "mean_acceptance_length": round(spec_accepted_total / spec_steps, 2),
+                }
+                if spec_steps > 0
+                else None
+            ),
         }
         if self._compaction_depth == 0:
             self.last_metrics = metrics

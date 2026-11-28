@@ -145,6 +145,7 @@ jobs:
           tests.test_edge_cases
           tests.test_tool_protocol
           tests.test_service_concurrency
+          tests.test_dflash2
 
   go-e2e:
     name: Go Playwright E2E UI Tests
