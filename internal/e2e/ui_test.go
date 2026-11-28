@@ -647,13 +647,37 @@ func TestSharedBrowserPanel(t *testing.T) {
 	}
 	waitVisible(t, p.Locator("#browser-panel #browser-title:has-text('Shared browser')"), "shared browser panel")
 
-	if err := p.Locator("#browser-url").Fill("https://example.com"); err != nil {
+	if err := p.Locator("#browser-url").Fill("example.com"); err != nil {
 		t.Fatalf("fill browser URL: %v", err)
 	}
 	if err := p.Locator("#browser-panel form.url-bar button[type='submit']").Click(); err != nil {
 		t.Fatalf("click Open: %v", err)
 	}
 	waitVisible(t, p.Locator("#browser-panel img.viewport-shot"), "live browser screenshot")
+
+	// Direct viewport pass-through: clicking and typing inside the viewport forwards actions.
+	if err := p.Locator("#browser-viewport").Click(); err != nil {
+		t.Fatalf("click viewport: %v", err)
+	}
+	WaitUntil(t, 4*time.Second, "browser_click_at sent", func() bool {
+		for _, a := range s.Backend.Stats().BrowserActions {
+			if a == "browser_click_at" {
+				return true
+			}
+		}
+		return false
+	})
+	if err := p.Locator("#browser-viewport").Press("Enter"); err != nil {
+		t.Fatalf("press Enter in viewport: %v", err)
+	}
+	WaitUntil(t, 4*time.Second, "browser_key sent", func() bool {
+		for _, a := range s.Backend.Stats().BrowserActions {
+			if a == "browser_key" {
+				return true
+			}
+		}
+		return false
+	})
 
 	// Page structure (DOM) tab.
 	if err := p.Locator("#browser-tab-dom").Click(); err != nil {

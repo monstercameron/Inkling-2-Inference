@@ -360,6 +360,7 @@
     "console": "コンソール",
     "empty": "ウェブサイトを開くと、隔離されたブラウザーセッションが始まります。",
     "shotAlt": "「{title}」のライブ表示",
+    "viewportLabel": "操作可能な共有ブラウザー画面（クリック・スクロール・文字入力に対応）",
     "consoleLabel": "JavaScript の式",
     "consolePlaceholder": "document.title",
     "run": "実行",

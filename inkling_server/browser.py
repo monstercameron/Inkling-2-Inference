@@ -71,7 +71,7 @@ STRING = {"type": "string"}
 BROWSER_TOOLS = [
     function(
         "open",
-        "Open a webpage URL in the shared browser and return its title, final URL, status, and a text preview.",
+        "Open a webpage URL in the shared browser and return its title, final URL, status, text preview, and numbered interactive element refs.",
         {"url": STRING},
         ("url",),
     ),
@@ -82,24 +82,30 @@ BROWSER_TOOLS = [
     ),
     function(
         "click",
-        "Click an element on the current page. Prefer `ref` from `browser_dom` (e.g. 'e3'), or pass a CSS `selector` or visible `text`.",
-        {"ref": STRING, "selector": STRING, "text": STRING},
+        "Click an element on the current page. Prefer `ref` from `browser_open`/`browser_dom` (e.g. 'e3'), or pass a CSS `selector`, visible `text`, or viewport `x`/`y` coordinates (1280x720).",
+        {"ref": STRING, "selector": STRING, "text": STRING, "x": {"type": "number"}, "y": {"type": "number"}},
     ),
     function(
         "fill",
-        "Type text into an input or textarea. Prefer `ref` from `browser_dom` (e.g. 'e2'), or pass a CSS `selector`. Set `submit: true` to press Enter afterward.",
+        "Type text into an input or textarea. Prefer `ref` from `browser_open`/`browser_dom` (e.g. 'e2'), or pass a CSS `selector`. Set `submit: true` to press Enter afterward.",
         {"ref": STRING, "selector": STRING, "text": STRING, "submit": {"type": "boolean"}},
         ("text",),
     ),
     function(
+        "type",
+        "Type text into the currently focused element on the page. Set `submit: true` to press Enter afterward.",
+        {"text": STRING, "submit": {"type": "boolean"}},
+        ("text",),
+    ),
+    function(
         "press",
-        "Press a keyboard key on the current page (e.g. 'Enter', 'Escape', 'Tab', 'PageDown', 'ArrowDown', 'Backspace').",
+        "Press a keyboard key or shortcut on the current page (e.g. 'Enter', 'Escape', 'Tab', 'PageDown', 'ArrowDown', 'Backspace', 'Control+a').",
         {"key": STRING},
         ("key",),
     ),
     function(
         "select",
-        "Select an option in a <select> dropdown by value or visible label. Prefer `ref` from `browser_dom`, or pass a CSS `selector`.",
+        "Select an option in a <select> dropdown by value or visible label. Prefer `ref` from `browser_open`/`browser_dom`, or pass a CSS `selector`.",
         {"ref": STRING, "selector": STRING, "value": STRING},
         ("value",),
     ),
@@ -131,6 +137,41 @@ BROWSER_TOOLS = [
         ("expression",),
     ),
 ]
+
+_ALLOWED_NAMED_KEYS = frozenset({
+    "Enter", "Backspace", "Delete", "Tab", "Escape", "Space",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "PageUp", "PageDown", "Home", "End",
+})
+_ALLOWED_MODIFIERS = frozenset({"Control", "Shift", "Alt", "Meta"})
+_ALLOWED_BUTTONS = frozenset({"left", "right", "middle"})
+
+
+def _validate_browser_key(key: str) -> tuple[str, str]:
+    """Validate a browser key or modifier chord and return (mode, normalized_key).
+
+    mode is 'insert' for single printable characters or 'press' for named keys/chords.
+    """
+    if not isinstance(key, str) or not key or len(key) > 32:
+        raise ValueError("Invalid browser key.")
+    if len(key) == 1:
+        if key == " ":
+            return "press", "Space"
+        if ord(key) < 32:
+            raise ValueError("Unsupported control character.")
+        return "insert", key
+    if key in _ALLOWED_NAMED_KEYS:
+        return "press", key
+    if "+" in key:
+        parts = key.split("+")
+        if len(parts) < 2 or len(parts) > 3:
+            raise ValueError("Unsupported browser key.")
+        mods, main = parts[:-1], parts[-1]
+        if any(m not in _ALLOWED_MODIFIERS for m in mods):
+            raise ValueError("Unsupported browser key.")
+        if main in _ALLOWED_NAMED_KEYS or (len(main) == 1 and main.isascii() and main.isalnum()):
+            return "press", "+".join([*mods, main])
+    raise ValueError("Unsupported browser key.")
 
 
 class BrowserSession:
@@ -298,7 +339,7 @@ class BrowserSession:
             return None
         return self.page.screenshot(type="jpeg", quality=70, animations="disabled", timeout=10000)
 
-    def _dom_snapshot(self, selector: str | None = None, include_html: bool = True):
+    def _dom_snapshot(self, selector: str | None = None, include_html: bool = True, max_elements: int = 150, max_text: int = 16000):
         if selector:
             element = self.page.locator(selector).first
             return {
@@ -307,16 +348,18 @@ class BrowserSession:
                 "html": (element.evaluate("e => e.outerHTML") or "")[:30000],
                 "text": (element.inner_text() or "")[:20000],
             }
-        data = self.page.evaluate("""() => {
+        data = self.page.evaluate("""({ maxElements, maxText }) => {
             document.querySelectorAll('[data-inkling-ref]').forEach(el => el.removeAttribute('data-inkling-ref'));
             const nodes = Array.from(document.querySelectorAll(
-                'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="tab"], [contenteditable="true"]'
+                'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [contenteditable="true"]'
             )).filter(el => {
                 const rects = el.getClientRects();
                 if (!rects.length) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
                 const st = getComputedStyle(el);
                 return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
-            }).slice(0, 150);
+            }).slice(0, maxElements);
             const elements = nodes.map((el, i) => {
                 const ref = 'e' + (i + 1);
                 el.setAttribute('data-inkling-ref', ref);
@@ -328,6 +371,8 @@ class BrowserSession:
                 if (name) item.name = name;
                 const type = el.getAttribute('type');
                 if (type) item.type = type;
+                const role = el.getAttribute('role');
+                if (role) item.role = role;
                 const ph = el.getAttribute('placeholder');
                 if (ph) item.placeholder = ph.slice(0, 120);
                 const href = el.getAttribute('href');
@@ -335,19 +380,37 @@ class BrowserSession:
                 if ('value' in el && typeof el.value === 'string' && el.value && el.type !== 'password') {
                     item.value = el.value.slice(0, 120);
                 }
+                if (el.disabled) item.disabled = true;
+                if (typeof el.checked === 'boolean' && (el.type === 'checkbox' || el.type === 'radio')) {
+                    item.checked = el.checked;
+                }
                 return item;
             });
             return {
                 title: document.title,
                 url: location.href,
                 scroll: { y: Math.round(window.scrollY), height: Math.round(document.documentElement.scrollHeight), viewport: window.innerHeight },
-                text: (document.body?.innerText || '').replace(/\\n{3,}/g, '\\n\\n').slice(0, 16000),
+                text: (document.body?.innerText || '').replace(/\\n{3,}/g, '\\n\\n').slice(0, maxText),
                 elements
             };
-        }""")
+        }""", {"maxElements": max_elements, "maxText": max_text})
         if include_html:
             data["html"] = _clean_html(self.page.content(), limit=10000)
         return data
+
+    def _page_summary(self, max_elements: int = 40, max_text: int = 1600) -> dict:
+        """Compact post-action page snapshot with fresh e1..eN refs so the model sees results immediately."""
+        try:
+            snap = self._dom_snapshot(selector=None, include_html=False, max_elements=max_elements, max_text=max_text)
+            return {
+                "url": snap.get("url") or self.page.url,
+                "title": snap.get("title") if snap.get("title") is not None else self._safe_title(),
+                "scroll": snap.get("scroll"),
+                "text_preview": snap.get("text", ""),
+                "elements": snap.get("elements", []),
+            }
+        except Exception:
+            return {"url": self.page.url, "title": self._safe_title()}
 
     def _action(self, name, arguments):
         if not isinstance(arguments, dict):
@@ -371,44 +434,77 @@ class BrowserSession:
                 self._blocked_navigation = False
                 raise ValueError("The browser cannot open Inkling Studio itself.")
             self._settle(1500)
-            preview = ""
-            try:
-                preview = (self.page.evaluate("() => (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1200)") or "")
-            except Exception:
-                pass
-            return {
-                "url": self.page.url,
-                "title": self._safe_title(),
-                "status": response.status if response else None,
-                "text_preview": preview,
-            }
+            summary = self._page_summary(max_elements=50, max_text=1800)
+            summary["status"] = response.status if response else None
+            return summary
         if self.page is None or self.page.is_closed():
             raise ValueError("Open a webpage first using browser_open.")
         self._adopt_pending_page()
         if name == "dom":
             return self._dom_snapshot(arguments.get("selector"), include_html=bool(arguments.get("include_html", True)))
         if name == "click":
-            locator = self._resolve_locator(arguments)
-            locator.scroll_into_view_if_needed(timeout=5000)
-            locator.click(timeout=12000)
-            if self._pending_page is None:
-                self.page.wait_for_timeout(150)
-            self._settle(1200)
+            if (
+                not (arguments.get("ref") or "").strip()
+                and not (arguments.get("selector") or "").strip()
+                and not (arguments.get("text") or "").strip()
+                and "x" in arguments and "y" in arguments
+            ):
+                x, y = float(arguments["x"]), float(arguments["y"])
+                if not (0 <= x <= 1280 and 0 <= y <= 720):
+                    raise ValueError("Click coordinates are outside the page.")
+                self.page.mouse.click(x, y)
+                self._settle(1000)
+            else:
+                locator = self._resolve_locator(arguments)
+                locator.scroll_into_view_if_needed(timeout=5000)
+                locator.click(timeout=12000)
+                if self._pending_page is None:
+                    self.page.wait_for_timeout(150)
+                self._settle(1200)
         elif name == "click_at":
+            if "x" not in arguments or "y" not in arguments:
+                raise ValueError("Provide `x` and `y` coordinates.")
             x, y = float(arguments["x"]), float(arguments["y"])
             if not (0 <= x <= 1280 and 0 <= y <= 720):
                 raise ValueError("Click coordinates are outside the page.")
-            self.page.mouse.click(x, y)
+            button = str(arguments.get("button") or "left").strip().lower()
+            if button not in _ALLOWED_BUTTONS:
+                raise ValueError("Unsupported mouse button.")
+            click_count = int(arguments.get("click_count", 1))
+            if click_count not in (1, 2):
+                raise ValueError("click_count must be 1 or 2.")
+            self.page.mouse.click(x, y, button=button, click_count=click_count)
+            if self._pending_page is None:
+                self.page.wait_for_timeout(100)
             self._settle(800)
         elif name == "fill":
             if "text" not in arguments:
                 raise ValueError("Provide `text` to fill.")
             locator = self._resolve_locator({"ref": arguments.get("ref"), "selector": arguments.get("selector")})
             locator.scroll_into_view_if_needed(timeout=5000)
-            locator.fill(str(arguments["text"]), timeout=12000)
+            text_val = str(arguments["text"])
+            try:
+                locator.fill(text_val, timeout=12000)
+            except Exception:
+                # Fallback for contenteditable / custom ARIA inputs where Playwright .fill() is rejected.
+                locator.click(timeout=5000)
+                self.page.keyboard.press("Control+a")
+                self.page.keyboard.insert_text(text_val)
             if arguments.get("submit"):
                 locator.press("Enter", timeout=5000)
                 self._settle(1500)
+            else:
+                self.page.wait_for_timeout(100)
+        elif name == "type":
+            text_val = arguments.get("text")
+            if not isinstance(text_val, str) or len(text_val) > 4000:
+                raise ValueError("Provide `text` up to 4,000 characters.")
+            self.page.keyboard.insert_text(text_val)
+            if arguments.get("submit"):
+                self.page.keyboard.press("Enter")
+                self._settle(1200)
+            else:
+                self.page.wait_for_timeout(80)
         elif name == "select":
             locator = self._resolve_locator({"ref": arguments.get("ref"), "selector": arguments.get("selector")})
             val = str(arguments.get("value", ""))
@@ -418,22 +514,13 @@ class BrowserSession:
                 locator.select_option(label=val, timeout=8000)
             self._settle(800)
         elif name in ("key", "press"):
-            key = arguments.get("key", "")
-            allowed = {
-                "Enter", "Backspace", "Delete", "Tab", "Escape", "Space",
-                "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-                "PageUp", "PageDown", "Home", "End",
-            }
-            if not isinstance(key, str) or not key or len(key) > 20:
-                raise ValueError("Invalid browser key.")
-            if len(key) == 1:
-                self.page.keyboard.insert_text(key)
-            elif key in allowed:
-                self.page.keyboard.press(key)
-                if key == "Enter":
-                    self._settle(1200)
+            mode, normalized = _validate_browser_key(arguments.get("key", ""))
+            if mode == "insert":
+                self.page.keyboard.insert_text(normalized)
             else:
-                raise ValueError("Unsupported browser key.")
+                self.page.keyboard.press(normalized)
+                if normalized == "Enter":
+                    self._settle(1200)
         elif name == "scroll":
             self.page.mouse.wheel(0, max(-4000, min(4000, int(arguments["pixels"]))))
             self.page.wait_for_timeout(150)
@@ -472,7 +559,7 @@ class BrowserSession:
             return {"value": value.get("value", value.get("description"))}
         else:
             raise ValueError(f"Unknown browser action: {name}")
-        return {"url": self.page.url, "title": self._safe_title()}
+        return self._page_summary(max_elements=40, max_text=1600)
 
     def _close(self):
         try:

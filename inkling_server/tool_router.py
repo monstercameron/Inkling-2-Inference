@@ -73,8 +73,8 @@ DEFAULT_HIGH_ENTROPY_THRESHOLD = 0.72
 DEFAULT_EXTREME_ENTROPY_THRESHOLD = 0.85
 DEFAULT_CUMULATIVE_TARGET = 0.90
 DEFAULT_MAX_TOOLS = 7
-DEFAULT_MAX_SIBLING_CAP = 10
-DEFAULT_MAX_COMPOUND_TOOLS = 16
+DEFAULT_MAX_SIBLING_CAP = 14
+DEFAULT_MAX_COMPOUND_TOOLS = 18
 DEFAULT_MAX_COMPOUND_FAMILIES = 3
 MAX_CRITERIA = 255
 MAX_DESC_CHARS = 260
@@ -288,6 +288,7 @@ def build_routing_state(
     """
     relevant: list[tuple[str, str, bool]] = []
     active_prefixes: set[str] = set()
+    browser_context_line: str | None = None
 
     last_user_idx = -1
     for idx, msg in enumerate(messages):
@@ -297,6 +298,13 @@ def build_routing_state(
     for idx, msg in enumerate(messages):
         role = msg.get("role")
         if role == "system" or role == "developer":
+            sys_text = _extract_text_content(msg.get("content"))
+            if "shared browser currently has" in sys_text.lower():
+                active_prefixes.add("browser_")
+                compact_sys = _WS_RE.sub(" ", sys_text).strip()
+                if len(compact_sys) > 260:
+                    compact_sys = compact_sys[:259].rstrip() + "…"
+                browser_context_line = compact_sys
             continue
         if role == "tool":
             tname = str(msg.get("name") or "").strip()
@@ -341,6 +349,8 @@ def build_routing_state(
         lines.append(entry)
         used += len(entry) + 1
     lines.reverse()
+    if browser_context_line:
+        lines.insert(0, f"Context: {browser_context_line}")
     state = "\n".join(lines) if lines else "User: Hello"
     return state, active_prefixes
 
@@ -400,11 +410,14 @@ def select_tools_from_scores(
     vague_prob = float(s_probs.get("unclear_vague", 0.0))
     simple_direct_prob = float(s_probs.get("simple_direct", 0.0))
 
-    # Tier 1: High-confidence direct answer (NEVER prune to direct if prompt is complex/multi-step).
+    # Tier 1: High-confidence direct answer (NEVER prune to direct if prompt is complex/multi-step
+    # or an active tool session such as an open shared browser is in progress).
+    has_active_family = bool(active_prefixes and any(p in family_members for p in active_prefixes))
     is_complex_signal = structural_complex or complex_prob >= DEFAULT_COMPLEX_SCOPE_THRESHOLD
     if (
         not required
         and not is_complex_signal
+        and not has_active_family
         and direct_prob >= direct_threshold
         and top_prob < min_tool_prob
         and top_fam_mass < DEFAULT_FAMILY_ACTIVE_THRESHOLD
@@ -426,6 +439,7 @@ def select_tools_from_scores(
     # ONLY when BOTH KnowLine heads strongly agree no tools are needed.
     if (
         not required
+        and not has_active_family
         and simple_direct_prob >= 0.70
         and complex_prob < 0.20
         and direct_prob >= 0.92

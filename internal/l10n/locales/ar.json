@@ -395,6 +395,7 @@
     "console": "وحدة التحكم",
     "empty": "افتح موقعًا لبدء جلسة متصفح معزولة.",
     "shotAlt": "عرض مباشر لـ «{title}»",
+    "viewportLabel": "صفحة المتصفح المشترك التفاعلية — انقر أو مرّر أو اكتب للتفاعل",
     "consoleLabel": "تعبير JavaScript",
     "consolePlaceholder": "document.title",
     "run": "تشغيل",

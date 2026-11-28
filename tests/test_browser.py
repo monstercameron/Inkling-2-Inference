@@ -63,6 +63,8 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         result = await self.browser.call("action", "browser_open", {"url": url})
         self.assertEqual(result["title"], "Browser test")
         self.assertEqual(result["status"], 200)
+        self.assertIn("Ready", result["text_preview"])
+        self.assertTrue(any(e.get("id") == "go" for e in result["elements"]))
         dom = await self.browser.call("action", "browser_dom", {})
         self.assertIn("Ready", dom["text"])
         self.assertIn('id="go"', dom["html"])
@@ -84,10 +86,37 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         sel_val = await self.browser.call("action", "browser_evaluate", {"expression": "document.querySelector('#choice').value"})
         self.assertEqual(sel_val["value"], "b")
 
-        # Click by ref
-        await self.browser.call("action", "browser_click", {"ref": go_el["ref"]})
+        # Click by ref returns post-action summary with updated text_preview
+        clicked = await self.browser.call("action", "browser_click", {"ref": go_el["ref"]})
+        self.assertIn("Clicked", clicked["text_preview"])
         dom = await self.browser.call("action", "browser_dom", {"selector": "#heading"})
         self.assertEqual(dom["text"], "Clicked")
+
+        # Direct viewport pass-through: click_at + keyboard chords + browser_type
+        box = await self.browser.call("action", "browser_evaluate", {
+            "expression": "(() => { const r = document.querySelector('#input').getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; })()"
+        })
+        pt = box["value"]
+        await self.browser.call("action", "browser_click_at", {"x": pt["x"], "y": pt["y"], "button": "left", "click_count": 1})
+        await self.browser.call("action", "browser_key", {"key": "Control+a"})
+        await self.browser.call("action", "browser_key", {"key": "Backspace"})
+        await self.browser.call("action", "browser_type", {"text": "typed-live", "submit": True})
+        typed_heading = await self.browser.call("action", "browser_dom", {"selector": "#heading"})
+        self.assertEqual(typed_heading["text"], "Submitted:typed-live")
+
+        # Negative paths for pass-through validation
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_click_at", {"x": 2000, "y": 10})
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_click_at", {"x": 10, "y": 10, "button": "side"})
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_click_at", {"x": 10, "y": 10, "click_count": 3})
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_key", {"key": "Control+Shift+Alt+x"})
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_key", {"key": "\x01"})
+        with self.assertRaises(ValueError):
+            await self.browser.call("action", "browser_type", {"text": 123})
         console = await self.browser.call("action", "browser_console", {})
         self.assertTrue(any("button clicked" in line["text"] for line in console["messages"]))
 

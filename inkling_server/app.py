@@ -619,7 +619,7 @@ _BUILTIN_TOOL_NAMES = frozenset(
     for group in (MEMORY_TOOLS, JOURNAL_TOOLS, NOTEPAD_TOOLS, STATS_TOOLS, MATH_TOOLS,
                   FS_TOOLS, SEARCH_TOOLS, BROWSER_TOOLS, VOICE_TOOLS)
     for entry in group
-)
+) | frozenset({"browser_click_at", "browser_key", "browser_reload"})
 
 
 def check_tool_request(request, name):

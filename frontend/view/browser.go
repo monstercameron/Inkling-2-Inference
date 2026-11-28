@@ -2,10 +2,70 @@ package view
 
 import (
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	. "github.com/monstercameron/GoWebComponents/v8/html/shorthand"
 	"github.com/monstercameron/GoWebComponents/v8/ui"
 )
+
+var browserNamedKeys = map[string]bool{
+	"Enter": true, "Backspace": true, "Delete": true, "Tab": true,
+	"Escape": true, "Space": true,
+	"ArrowUp": true, "ArrowDown": true, "ArrowLeft": true, "ArrowRight": true,
+	"PageUp": true, "PageDown": true, "Home": true, "End": true,
+}
+
+// formatViewportKey converts a DOM keydown KeyInfo into the key string accepted
+// by /api/browser/action (browser_key), returning false for lone modifiers or IME.
+func formatViewportKey(k KeyInfo) (string, bool) {
+	if k.Composing || k.Key == "" {
+		return "", false
+	}
+	switch k.Key {
+	case "Control", "Shift", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock", "Dead", "Process", "Unidentified":
+		return "", false
+	}
+	key := k.Key
+	if key == " " {
+		key = "Space"
+	}
+	if k.Ctrl || k.Alt || k.Meta {
+		var mods []string
+		if k.Ctrl {
+			mods = append(mods, "Control")
+		}
+		if k.Alt {
+			mods = append(mods, "Alt")
+		}
+		if k.Meta {
+			mods = append(mods, "Meta")
+		}
+		if k.Shift {
+			mods = append(mods, "Shift")
+		}
+		if browserNamedKeys[key] {
+			return strings.Join(append(mods, key), "+"), true
+		}
+		if len(key) == 1 && ((key[0] >= 'a' && key[0] <= 'z') || (key[0] >= 'A' && key[0] <= 'Z') || (key[0] >= '0' && key[0] <= '9')) {
+			return strings.Join(append(mods, strings.ToLower(key)), "+"), true
+		}
+		return "", false
+	}
+	if k.Shift && key == "Tab" && !k.Ctrl && !k.Alt && !k.Meta {
+		return "Shift+Tab", true
+	}
+	if browserNamedKeys[key] {
+		return key, true
+	}
+	if utf8.RuneCountInString(key) == 1 {
+		r, _ := utf8.DecodeRuneInString(key)
+		if r >= 32 {
+			return key, true
+		}
+	}
+	return "", false
+}
 
 type browserTab struct{ ID, Icon, Key string }
 
@@ -40,8 +100,58 @@ func BrowserPanel(p BrowserProps) ui.Node {
 	var body ui.Node
 	switch {
 	case p.ActiveTab == "page" && p.State.Open:
-		body = Div(ClassStr("viewport"), Img(ClassStr("viewport-shot"), Src(fmt.Sprintf("/api/browser/screenshot?v=%d", p.ScreenshotRev)),
-			altText(tr.T("browser.shotAlt", Args{"title": p.State.Title}))))
+		body = Div(
+			ID("browser-viewport"),
+			ClassStr("viewport is-interactive"),
+			TabIndex(0),
+			Role("application"),
+			AriaLabel(tr.T("browser.viewportLabel")),
+			OnClick(func(e ui.Event) {
+				if p.OnViewportClick == nil {
+					return
+				}
+				if x, y, ok := viewportPoint(e); ok {
+					p.OnViewportClick(x, y, "left", 1)
+				}
+			}),
+			OnDoubleClick(func(e ui.Event) {
+				if p.OnViewportClick == nil {
+					return
+				}
+				if x, y, ok := viewportPoint(e); ok {
+					p.OnViewportClick(x, y, "left", 2)
+				}
+			}),
+			OnContextMenu(func(e ui.Event) {
+				if p.OnViewportClick == nil {
+					return
+				}
+				e.PreventDefault()
+				if x, y, ok := viewportPoint(e); ok {
+					p.OnViewportClick(x, y, "right", 1)
+				}
+			}),
+			OnWheel(func(e ui.Event) {
+				if p.OnViewportScroll == nil {
+					return
+				}
+				if dy, ok := wheelDeltaY(e); ok {
+					p.OnViewportScroll(dy)
+				}
+			}),
+			OnKeyDown(func(e ui.Event) {
+				if p.OnViewportKey == nil {
+					return
+				}
+				if key, ok := formatViewportKey(keyInfo(e)); ok {
+					e.PreventDefault()
+					p.OnViewportKey(key)
+				}
+			}),
+			Img(ClassStr("viewport-shot"), Attr("draggable", "false"),
+				Src(fmt.Sprintf("/api/browser/screenshot?v=%d", p.ScreenshotRev)),
+				altText(tr.T("browser.shotAlt", Args{"title": p.State.Title}))),
+		)
 	case p.ActiveTab == "page":
 		body = Div(ClassStr("viewport is-empty"), Icon("globe"), P(tr.T("browser.empty")))
 	default:
@@ -61,7 +171,7 @@ func BrowserPanel(p BrowserProps) ui.Node {
 			IconButton("back", tr.T("browser.back"), p.OnBack),
 			IconButton("refresh", tr.T("browser.reload"), p.OnReload),
 			Label(For("browser-url"), ClassStr("sr-only"), tr.T("browser.address")),
-			Input(ID("browser-url"), ClassStr("input"), Type("url"), Attr("inputmode", "url"), Attr("autocomplete", "url"),
+			Input(ID("browser-url"), ClassStr("input"), Type("text"), Attr("inputmode", "url"), Attr("autocomplete", "url"), Attr("spellcheck", "false"),
 				Placeholder("https://example.com"), Value(p.URLInput), Dir("ltr"),
 				OnInput(func(e ui.Event) { p.OnURLInput(e.GetValue()) })),
 			Button(ClassStr("btn btn-primary btn-sm"), Type("submit"), tr.T("browser.open")),

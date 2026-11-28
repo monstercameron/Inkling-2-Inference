@@ -368,6 +368,7 @@
     "console": "Console",
     "empty": "Open a website to start an isolated browser session.",
     "shotAlt": "Live view of “{title}”",
+    "viewportLabel": "Interactive shared browser page — click, scroll, or type to interact",
     "consoleLabel": "JavaScript expression",
     "consolePlaceholder": "document.title",
     "run": "Run",

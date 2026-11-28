@@ -550,6 +550,8 @@ func (m *MockBackend) handleBrowserAction(w http.ResponseWriter, r *http.Request
 	switch body.Name {
 	case "browser_reload":
 		writeJSON(w, http.StatusOK, domain.BrowserState{Open: m.browserOpen, URL: m.browserURL, Title: m.browserTitle})
+	case "browser_click_at", "browser_key", "browser_scroll":
+		writeJSON(w, http.StatusOK, domain.BrowserState{Open: m.browserOpen, URL: m.browserURL, Title: m.browserTitle})
 	case "browser_open":
 		u := fmt.Sprint(body.Arguments["url"])
 		if m.browserURL != "" {

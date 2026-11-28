@@ -365,6 +365,16 @@ func (cr *ChatRunner) Run(
 			}()
 		}
 		fetchAsync(opts.BrowserEnabled, "/api/browser/tools", true, &browserTools)
+		if opts.BrowserEnabled {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var live domain.BrowserState
+				if err := httpJSON(http.MethodGet, "/api/browser/status", nil, &live); err == nil {
+					browserState = live
+				}
+			}()
+		}
 		fetchAsync(opts.FSEnabled && st.FS.ToolCount > 0, "/api/fs/tools", true, &fsTools)
 		fetchAsync(opts.MCPEnabled && st.MCP.ToolCount > 0, "/api/mcp/tools", false, &mcpTools)
 		fetchAsync(st.Notify.ToolCount > 0, "/api/notify/tools", true, &notifyTools)
@@ -645,14 +655,27 @@ func (cr *ChatRunner) Run(
 					}
 				case browserSet[c.Function.Name]:
 					toolErr = httpJSON(http.MethodPost, "/api/browser/action", map[string]any{"name": c.Function.Name, "arguments": args}, &result)
-					if urlStr, ok := result["url"].(string); ok {
-						browserState.Open = true
-						browserState.URL = urlStr
-						if titleStr, ok := result["title"].(string); ok {
-							browserState.Title = titleStr
+					if toolErr == nil {
+						if urlStr, ok := result["url"].(string); ok && urlStr != "" {
+							browserState.Open = true
+							browserState.URL = urlStr
+							if titleStr, ok := result["title"].(string); ok {
+								browserState.Title = titleStr
+							}
+						} else {
+							var live domain.BrowserState
+							if err := httpJSON(http.MethodGet, "/api/browser/status", nil, &live); err == nil {
+								browserState = live
+							}
 						}
-						if cb.OnBrowserOpen != nil {
-							cb.OnBrowserOpen(browserState)
+						if browserState.Open {
+							browserState.Message = browserState.Title
+							if browserState.Message == "" {
+								browserState.Message = browserState.URL
+							}
+							if cb.OnBrowserOpen != nil {
+								cb.OnBrowserOpen(browserState)
+							}
 						}
 					}
 				case notifySet[c.Function.Name]:

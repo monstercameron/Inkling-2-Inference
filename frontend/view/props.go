@@ -221,8 +221,11 @@ type BrowserProps struct {
 	OnEndSession   func()
 	OnToggleChat   func(v bool)
 	OnSelectTab    func(tab string)
-	OnConsoleInput func(v string)
-	OnRunConsole   func()
+	OnConsoleInput   func(v string)
+	OnRunConsole     func()
+	OnViewportClick  func(x, y float64, button string, clickCount int)
+	OnViewportScroll func(deltaY int)
+	OnViewportKey    func(key string)
 }
 
 // DeckProps drive the control deck view.

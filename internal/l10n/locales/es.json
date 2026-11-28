@@ -368,6 +368,7 @@
     "console": "Consola",
     "empty": "Abre un sitio web para iniciar una sesión de navegador aislada.",
     "shotAlt": "Vista en directo de «{title}»",
+    "viewportLabel": "Página interactiva del navegador compartido: haz clic, desplázate o escribe para interactuar",
     "consoleLabel": "Expresión de JavaScript",
     "consolePlaceholder": "document.title",
     "run": "Ejecutar",

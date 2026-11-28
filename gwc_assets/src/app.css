@@ -863,6 +863,8 @@ select.input {
 .viewport.is-empty { gap: var(--space-4); padding: var(--space-12); text-align: center; color: var(--text-3); align-content: center; }
 .viewport.is-empty .icon { width: var(--space-15); height: var(--space-15); color: var(--accent-text); animation: float 5s ease-in-out infinite; }
 .viewport-shot { width: 100%; height: auto; display: block; animation: fade-in var(--t-med); }
+.viewport.is-interactive { cursor: pointer; user-select: none; }
+.viewport.is-interactive:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--ring-soft-sm); }
 .inspector { display: grid; gap: var(--space-4); flex: 1; grid-template-rows: 1fr auto; }
 .inspector pre { margin: 0; padding: var(--space-6); overflow: auto; max-height: 52vh; border-radius: var(--r-md); background: var(--surface-2); border: var(--border); font-family: var(--mono); font-size: var(--text-xs); white-space: pre-wrap; direction: ltr; text-align: left; }
 .console-form { display: flex; gap: var(--space-3); }

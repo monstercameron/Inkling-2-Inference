@@ -13,8 +13,39 @@ import (
 	"inkling-studio/internal/l10n"
 )
 
-// ---------------------------------------------------------------------------
-// Fixtures
+func TestFormatViewportKey(t *testing.T) {
+	good := []struct {
+		in   KeyInfo
+		want string
+	}{
+		{KeyInfo{Key: "a"}, "a"},
+		{KeyInfo{Key: " "}, "Space"},
+		{KeyInfo{Key: "Enter"}, "Enter"},
+		{KeyInfo{Key: "ArrowDown"}, "ArrowDown"},
+		{KeyInfo{Key: "A", Ctrl: true}, "Control+a"},
+		{KeyInfo{Key: "Tab", Shift: true}, "Shift+Tab"},
+		{KeyInfo{Key: "ArrowLeft", Alt: true}, "Alt+ArrowLeft"},
+	}
+	for _, tc := range good {
+		got, ok := formatViewportKey(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("formatViewportKey(%+v) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+		}
+	}
+	bad := []KeyInfo{
+		{},
+		{Key: "Control"},
+		{Key: "Shift"},
+		{Key: "a", Composing: true},
+		{Key: "F12"},
+		{Key: "!", Ctrl: true},
+	}
+	for _, tc := range bad {
+		if got, ok := formatViewportKey(tc); ok {
+			t.Errorf("formatViewportKey(%+v) = (%q, true), want false", tc, got)
+		}
+	}
+}
 
 func noop()             {}
 func noopS(string)      {}

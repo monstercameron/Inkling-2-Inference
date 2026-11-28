@@ -368,6 +368,7 @@
     "console": "Konsole",
     "empty": "Öffne eine Website, um eine isolierte Browsersitzung zu starten.",
     "shotAlt": "Live-Ansicht von „{title}“",
+    "viewportLabel": "Interaktive Seite im geteilten Browser – klicken, scrollen oder tippen zum Interagieren",
     "consoleLabel": "JavaScript-Ausdruck",
     "consolePlaceholder": "document.title",
     "run": "Ausführen",

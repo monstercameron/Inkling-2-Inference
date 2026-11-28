@@ -163,6 +163,7 @@ func App() ui.Node {
 	composerOpts := useInitialState(func() domain.ComposerOptions {
 		return domain.ComposerOptions{
 			ReasoningEffort: "low",
+			BrowserEnabled:  true,
 			SearchEnabled:   true,
 			FSEnabled:       true,
 			AppsEnabled:     true,
@@ -189,6 +190,8 @@ func App() ui.Node {
 	browserInspector := ui.UseState("")
 	browserConsoleExpr := ui.UseState("")
 	browserShotRev := ui.UseState(1)
+	browserScrollPending := ui.UseRef(0)
+	browserScrollTimer := ui.UseRef((*time.Timer)(nil))
 
 	deckQuery := ui.UseState("")
 	deckHits := ui.UseState([]domain.SearchHit(nil))
@@ -524,6 +527,42 @@ func App() ui.Node {
 		}()
 	}
 
+	// Keep the live shared-browser viewport fresh while the page tab is visible.
+	ui.UseEffect(func() func() {
+		if !browserOpen.Get() || !browserState.Get().Open || browserTab.Get() != "page" {
+			return nil
+		}
+		done := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(2 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-tk.C:
+					var bs domain.BrowserState
+					if err := httpJSON(http.MethodGet, "/api/browser/status", nil, &bs); err == nil {
+						if bs.Open {
+							bs.Message = bs.Title
+							if bs.Message == "" {
+								bs.Message = bs.URL
+							}
+							if bs.URL != browserState.Get().URL {
+								browserURLInput.Set(bs.URL)
+							}
+						}
+						browserState.Set(bs)
+						if bs.Open {
+							browserShotRev.Set(browserShotRev.Get() + 1)
+						}
+					}
+				}
+			}
+		}()
+		return func() { close(done) }
+	}, browserOpen.Get(), browserState.Get().Open, browserTab.Get())
+
 	doAction := func(busyKey, method, path string, body any, onOK func()) {
 		busy.Set(view.Msg(busyKey))
 		errMsg.Set(view.Txt{})
@@ -545,9 +584,17 @@ func App() ui.Node {
 			OnThreadLiveUpdate: upsertThreadLive,
 			OnThreadPatch:      patchThread,
 			OnBrowserOpen: func(bs domain.BrowserState) {
+				if bs.Open && bs.Message == "" {
+					bs.Message = bs.Title
+					if bs.Message == "" {
+						bs.Message = bs.URL
+					}
+				}
 				browserOpen.Set(true)
 				browserState.Set(bs)
-				browserURLInput.Set(bs.URL)
+				if bs.URL != "" {
+					browserURLInput.Set(bs.URL)
+				}
 				browserShotRev.Set(browserShotRev.Get() + 1)
 			},
 			OnVoiceChanged: refreshStatus,
@@ -1471,6 +1518,77 @@ func App() ui.Node {
 					browserInspector.Set(stringify(res))
 					browserConsoleExpr.Set("")
 					setElementValue("browser-console", "")
+				}()
+			},
+			OnViewportClick: func(x, y float64, button string, clickCount int) {
+				go func() {
+					var res domain.BrowserState
+					err := browserAction("browser_click_at", map[string]any{
+						"x":           x,
+						"y":           y,
+						"button":      button,
+						"click_count": clickCount,
+					}, &res)
+					if err != nil {
+						setError(view.RawText(err.Error()))
+						return
+					}
+					if res.URL != "" {
+						res.Open = true
+						res.Message = res.Title
+						if res.Message == "" {
+							res.Message = res.URL
+						}
+						browserState.Set(res)
+						browserURLInput.Set(res.URL)
+						browserShotRev.Set(browserShotRev.Get() + 1)
+					} else {
+						refreshBrowser()
+					}
+				}()
+			},
+			OnViewportScroll: func(deltaY int) {
+				browserScrollPending.Set(browserScrollPending.Get() + deltaY)
+				if prev := browserScrollTimer.Get(); prev != nil {
+					prev.Stop()
+				}
+				browserScrollTimer.Set(time.AfterFunc(80*time.Millisecond, func() {
+					dy := browserScrollPending.Get()
+					browserScrollPending.Set(0)
+					if dy == 0 {
+						return
+					}
+					if dy > 4000 {
+						dy = 4000
+					} else if dy < -4000 {
+						dy = -4000
+					}
+					if err := browserAction("browser_scroll", map[string]any{"pixels": dy}, nil); err != nil {
+						setError(view.RawText(err.Error()))
+						return
+					}
+					browserShotRev.Set(browserShotRev.Get() + 1)
+				}))
+			},
+			OnViewportKey: func(key string) {
+				go func() {
+					var res domain.BrowserState
+					if err := browserAction("browser_key", map[string]any{"key": key}, &res); err != nil {
+						setError(view.RawText(err.Error()))
+						return
+					}
+					if res.URL != "" {
+						res.Open = true
+						res.Message = res.Title
+						if res.Message == "" {
+							res.Message = res.URL
+						}
+						browserState.Set(res)
+						browserURLInput.Set(res.URL)
+						browserShotRev.Set(browserShotRev.Get() + 1)
+					} else {
+						refreshBrowser()
+					}
 				}()
 			},
 		},

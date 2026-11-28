@@ -122,6 +122,29 @@ class ToolRouterUnitTests(unittest.TestCase):
         self.assertIsNotNone(guidance)
         self.assertIn("Multi-part request", guidance)
 
+    def test_open_shared_browser_context_preserves_full_browser_toolset(self):
+        from inkling_server.browser import BROWSER_TOOLS
+
+        msgs = [
+            {
+                "role": "system",
+                "content": 'You share a live, interactive web browser panel with the user via browser_* tools. The shared browser currently has "Example Domain" (https://example.com) open.',
+            },
+            {"role": "user", "content": "Click the Learn more link on this page"},
+        ]
+        state, active_prefixes = build_routing_state(msgs)
+        self.assertIn("browser_", active_prefixes)
+        self.assertIn("Example Domain", state)
+
+        tools = [*_sample_tools(), *BROWSER_TOOLS]
+        # Even if KnowLine leans toward direct, active open browser context keeps all browser_* tools available.
+        probs = {"none": 0.93, "browser_click": 0.03, "browser_dom": 0.02}
+        res = select_tools_from_scores(tools, probs, required=False, active_prefixes=active_prefixes)
+        self.assertNotEqual(res.mode, "direct")
+        browser_names = [t["function"]["name"] for t in BROWSER_TOOLS]
+        for bname in browser_names:
+            self.assertIn(bname, res.selected_names)
+
     def test_routed_mode_emits_no_biased_top_match_steering(self):
         tools = _sample_tools()
         probs = {"none": 0.03, "journal_save": 0.88, "journal_list": 0.05, "notepad_save": 0.02}
