@@ -153,10 +153,72 @@ class InklingEngine:
                 "dedicated_gib": round(self.dedicated_bytes / scale, 2),
                 "budget_gib": round(self.dedicated_bytes * self.settings.gpu_memory_fraction / scale, 2)}
 
+    def _load_dflash2(self, report=None):
+        """Load and warm up the DFlash 2 drafter if enabled and weights are found."""
+        self._dflash2 = None
+        if not self.settings.speculative_decoding or self._decode_runner is None:
+            return
+        explicit = (self.settings.draft_model_path or "").strip() or None
+        df_paths = resolve_dflash2_path(self.settings.model_path, explicit_path=explicit)
+        if df_paths is None:
+            return
+        try:
+            if report is not None:
+                report("Loading DFlash 2 drafter", 0.99)
+            drafter = DFlash2Drafter.from_pretrained(df_paths[0], df_paths[1], device="cuda", dtype=torch.bfloat16)
+            self._decode_runner.enable_verify(
+                block_size=drafter.cfg.block_size,
+                tap_visits=drafter.cfg.target_layer_ids,
+            )
+            drafter.reset()
+            drafter.draft_block(
+                0, 8, self.model.model.embed_tokens, self.model.lm_head.weight,
+                temperature=0.0, valid_vocab_size=int(self.model.config.vocab_size),
+            )
+            if self._decode_runner.verify_taps_gpu is not None:
+                drafter.ingest_step(self._decode_runner.verify_taps_gpu, start_pos=0, num_valid=1)
+            drafter.reset()
+            self._dflash2 = drafter
+        except Exception:
+            self._dflash2 = None
+
     def update_settings(self, settings):
         self._configure_memory(settings.gpu_memory_fraction)
+        prev_turbo = self.settings.turbo_mode
+        prev_spec = self.settings.speculative_decoding
+        prev_draft_path = self.settings.draft_model_path
         self.settings.context_length = settings.context_length
         self.settings.gpu_memory_fraction = settings.gpu_memory_fraction
+        self.settings.speculative_decoding = settings.speculative_decoding
+        self.settings.draft_model_path = settings.draft_model_path
+        self.settings.turbo_mode = settings.turbo_mode
+
+        if self.model is not None:
+            from .loop_opt import get_tail_skip_config
+
+            turbo_changed = settings.turbo_mode != prev_turbo
+            if turbo_changed and hasattr(self.model, "model"):
+                self.model.model._tail_skip_cfg = get_tail_skip_config(settings.turbo_mode)
+
+            spec_changed = (settings.speculative_decoding != prev_spec) or (settings.draft_model_path != prev_draft_path)
+            with torch.inference_mode():
+                if not settings.speculative_decoding:
+                    if self._dflash2 is not None or (self._decode_runner is not None and self._decode_runner.has_verify_graph):
+                        self._dflash2 = None
+                        if self._decode_runner is not None:
+                            self._decode_runner.disable_verify()
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    if turbo_changed and self._decode_runner is not None:
+                        self._decode_runner.recapture()
+                else:
+                    if turbo_changed and self._decode_runner is not None:
+                        self._decode_runner.recapture()
+                    if spec_changed or self._dflash2 is None:
+                        self._load_dflash2()
+                if (turbo_changed or spec_changed) and torch.cuda.is_available():
+                    torch.cuda.synchronize()
 
     def load(self, cancel=None):
         def report(stage, fraction=None):
@@ -189,7 +251,7 @@ class InklingEngine:
             install_attention_residuals(self.model)
             install_message_gates(self.model)
             install_clipping(self.model)
-            install_fused_loop(self.model)
+            install_fused_loop(self.model, tail_skip_mode=self.settings.turbo_mode)
             self._decode_runner = StaticDecodeRunner(self.model) if hasattr(self.model, "config") else None
             self._sampler = FastTokenSampler("cuda") if torch.cuda.is_available() else FastTokenSampler("cpu")
             self._cache_special_tokens()
@@ -199,28 +261,8 @@ class InklingEngine:
                 report("Capturing CUDA graph", 0.99)
                 with torch.inference_mode():
                     self._decode_runner.warmup(self.settings.context_length)
-                    # Optional DFlash 2 block-diffusion speculative drafter (auto-detected if present).
-                    df_paths = resolve_dflash2_path(self.settings.model_path)
-                    if df_paths is not None:
-                        try:
-                            report("Loading DFlash 2 drafter", 0.99)
-                            drafter = DFlash2Drafter.from_pretrained(df_paths[0], df_paths[1], device="cuda", dtype=torch.bfloat16)
-                            self._decode_runner.enable_verify(
-                                block_size=drafter.cfg.block_size,
-                                tap_visits=drafter.cfg.target_layer_ids,
-                            )
-                            # Warm up DFlash 2 draft + ingest CUDA Graphs so first request has zero JIT stall.
-                            drafter.reset()
-                            drafter.draft_block(
-                                0, 8, self.model.model.embed_tokens, self.model.lm_head.weight,
-                                temperature=0.0, valid_vocab_size=int(self.model.config.vocab_size),
-                            )
-                            if self._decode_runner.verify_taps_gpu is not None:
-                                drafter.ingest_step(self._decode_runner.verify_taps_gpu, start_pos=0, num_valid=1)
-                            drafter.reset()
-                            self._dflash2 = drafter
-                        except Exception:
-                            self._dflash2 = None
+                    # Optional DFlash 2 block-diffusion speculative drafter (auto-detected if enabled & present).
+                    self._load_dflash2(report=report)
                     # Pre-compile Triton prefill kernels across all MoE tile sizes (BM=32/64/128) & attention tiles.
                     for warm_len in (16, 65):
                         warm_ids = torch.zeros((1, warm_len), dtype=torch.long, device="cuda")
@@ -536,7 +578,8 @@ class InklingEngine:
         # while keeping peak scratch memory well within budget across long contexts.
         prefill_chunk = 4096 if prompt_count <= 32768 else 2048
         use_spec = (
-            self._decode_runner is not None
+            self.settings.speculative_decoding
+            and self._decode_runner is not None
             and self._dflash2 is not None
             and self._decode_runner.has_verify_graph
             and tokens.is_cuda

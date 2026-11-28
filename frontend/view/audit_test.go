@@ -134,7 +134,7 @@ func fixtureSettings(tab string) SettingsProps {
 		Model:  ModelVM{State: ModelLoading, Percent: pct(55), HasGPU: true, GPUUsedGiB: 12, GPUTotalGiB: 96, HasSystemRAM: true, RAMAvailGiB: 9, CommitGiB: 60, Error: "out of memory"},
 		Status: st,
 		Draft: domain.Settings{
-			Load:       domain.LoadSettings{ModelPath: `C:\models\inkling`, ContextLength: 65536, GPUMemoryFraction: 0.9},
+			Load:       domain.LoadSettings{ModelPath: `C:\models\inkling`, ContextLength: 65536, GPUMemoryFraction: 0.9, SpeculativeDecoding: true, TurboMode: "off"},
 			Generation: domain.GenerationSettings{Temperature: 0.7, TopP: 0.95, MaxTokens: 4096, ReasoningEffort: "low", ResponseFormat: "json_schema", JSONSchema: "{}", SystemPrompt: "Be kind"},
 			Voice:      domain.VoiceSettings{TTSEngine: "magpie", MagpieVoice: "Aria", MagpieSpeed: 1.2, WakeWord: "computer", ThinkingFillers: true},
 			Search:     domain.SearchSettings{Provider: "brave", MaxResults: 5, SafeSearch: "moderate"},

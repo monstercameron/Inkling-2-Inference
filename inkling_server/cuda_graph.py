@@ -527,6 +527,31 @@ class StaticDecodeRunner:
         if self.cache is not None:
             self._capture_verify_graph()
 
+    def disable_verify(self):
+        """Release verify CUDA Graph and staging buffers when speculative decoding is turned off."""
+        self.verify_block_size = 0
+        self.verify_graph = None
+        self.verify_logits_gpu = None
+        self.verify_taps_gpu = None
+        self.verify_tokens_gpu = None
+        self.verify_pos_gpu = None
+        self._verify_args_gpu = None
+        self._verify_args_cpu = None
+        if self.cache is not None:
+            self.cache.conv_verify_stage = None
+            self.cache._conv_flat_stage = None
+            self.cache._conv_verify_block_size = 0
+
+    def recapture(self):
+        """Re-capture M=1 and verify CUDA Graphs in place after kernel-mode changes (idle only)."""
+        if self.cache is None:
+            return
+        cap = self.cache.full_capacity
+        self.graph = None
+        self.verify_graph = None
+        self.cache = None
+        self._capture(cap)
+
     def warmup(self, max_context: int):
         """Pre-capture the CUDA Graph during model load so short and long prompts have instant TTFT."""
         free_bytes = torch.cuda.mem_get_info()[0]

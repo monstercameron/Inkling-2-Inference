@@ -1,5 +1,47 @@
 # Inkling Studio dev log
 
+## 2026-11-28 — DFlash 2 Block-Diffusion Speculative Decoding, Blackwell Small-M Verify Kernels & Model Settings Controls (v1.19.0–v1.20.0)
+
+### Summary
+
+Implemented a native Triton + CUDA-Graph **DFlash 2 block-diffusion speculative decoding engine** (`inkling_server/dflash2.py`) alongside Blackwell SM121 small-M verify kernels, doubled sliding-window KV rings, single-launch flat convolution commits, and opt-in MoE expert tail-skipping (`off` / `turbo` / `turbo-max`). Exposed DFlash 2 speculative decoding, custom drafter path override, and Turbo mode directly in **Settings → Model** (applying live when the model is awake).
+
+### Where to get the DFlash 2 drafter
+
+Download the Apache-2.0 DFlash 2 drafter weights from Hugging Face:
+
+- **Repository:** `https://huggingface.co/incoai/Inkling-2-Mini-DFlash2`
+- **Files needed (~990 MB total):** `config.json` and `model.safetensors`
+- **Quick install (auto-detected automatically):** place both files in `~/models/Inkling-2-Mini-DFlash2` (or in an `Inkling-2-Mini-DFlash2` folder directly next to your `Inkling-2-Mini` checkpoint):
+  ```powershell
+  hf download incoai/Inkling-2-Mini-DFlash2 --local-dir "$HOME/models/Inkling-2-Mini-DFlash2"
+  ```
+- **Custom path or toggle:** open **Settings → Model** to toggle **DFlash 2 speculative decoding** on/off, point **DFlash 2 drafter folder** at any custom directory, or switch **Expert tail-skipping (Turbo)** between **Off (Exact)**, **Turbo**, and **Turbo Max**. Environment overrides (`INKLING_DFLASH2=0`, `INKLING_DFLASH2_PATH=...`, `INKLING_TURBO=turbo|turbo-max`) also continue to work.
+- If the drafter weights are not installed, Inkling Studio automatically falls back to standard exact CUDA-Graphed M=1 decoding with zero errors.
+
+### Benchmarks (RTX Spark N1X 96 GiB, SM 12.1, NVFP4)
+
+| Workload | Exact Baseline (M=1) | DFlash 2 Exact (`turbo=off`) | DFlash 2 + `turbo-max` |
+|---|---:|---:|---:|
+| Code (Quicksort) | 34.8 tok/s | **59.48 tok/s** (1.71×, 3.88 tok/step) | **80.16 tok/s** (2.31×, 4.57 tok/step) |
+| Math (Sum of squares) | 34.9 tok/s | **73.32 tok/s** (2.10×, 4.79 tok/step) | **101.64 tok/s** (2.91×, 5.64 tok/step) |
+| Chat / Creative | 34.5 tok/s | **45.15 tok/s** (1.31×, 2.66 tok/step) | **45.15 tok/s** (1.31×, 2.66 tok/step) |
+| Counting / Repetitive | 38.8 tok/s | **134.16 tok/s** (3.46×, 7.32 tok/step) | **107.29 tok/s** (2.77×, 5.96 tok/step) |
+
+Live end-to-end `InklingEngine` streaming verification:
+- Greedy (`T=0`): **76.07 tok/s** (mean 4.91 accepted tokens/step, 100% bit-exact to greedy baseline).
+- Stochastic (`T=0.7, top_p=0.95`): **66.34 tok/s** (mean 4.69 accepted tokens/step, lossless rejection sampling).
+
+### Key Technical Changes
+
+- **DFlash 2 Drafter (`inkling_server/dflash2.py`):** 5-layer bidirectional sliding-window (`2048`) drafter conditioned on target hidden taps `[5, 23, 41, 48]`, 2-tap group-16 dynamic causal conv Triton kernel, per-tensor FP8 E4M3 fast path via `torch._scaled_mm` for draft linear layers + screening `lm_head`, CUDA-Graphed Split-KV ring-attention draft (`~4.7 ms`, shared by greedy and stochastic modes) + step ingest (`~0.55 ms`), and fused greedy bilinear rank-256 candidate selector.
+- **Blackwell Small-M Verify Kernels (`inkling_server/quantization.py`, `inkling_server/attention.py`, `inkling_server/cuda_graph.py`, `inkling_server/convolution.py`):**
+  - Lowered grouped `tl.dot_scaled` threshold from `16 → 4` with `BM=32, BN=64` small-M config and tight `max_tiles` (33% faster `M=8` NVFP4 MoE).
+  - Added CUDA-Graph-safe `verify_attention_gated_static` (GQA-3 Tensor-Core Split-KV sharing K/V loads across 24 query rows = 3 heads × 8 tokens; matches M=1 decode within 1 BF16 ULP).
+  - Doubled SWA ring capacity (`2048` for `W=1024`) so rejected speculative slots never overwrite live tokens (zero KV rollback) and packed all 192 short-conv states into one contiguous tensor for 1-kernel `commit_verify` (`4.5 ms → 0.3 ms`).
+- **Opt-In Expert Tail-Skipping & Settings UI (`inkling_server/loop_opt.py`, `inkling_server/settings.py`, `inkling_server/engine.py`, `frontend/view/settings.go`, `internal/domain/types.go`, `internal/l10n/locales/*.json`):**
+  - Added `speculative_decoding`, `draft_model_path`, and `turbo_mode` (`off` / `turbo` / `turbo-max`) to `LoadSettings` and the **Settings → Model** panel across all 5 locales (`en`, `es`, `de`, `ja`, `ar`), with live GPU recapture/toggle support in `InklingEngine.update_settings`.
+
 ## 2026-11-27 (Part 6) — Android phone client status
 
 ### Available on home Wi-Fi

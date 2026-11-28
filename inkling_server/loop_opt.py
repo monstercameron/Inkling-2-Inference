@@ -150,8 +150,8 @@ def _router_sigmoid_topk8_kernel(
     tl.store(weights_ptr + base + 7, w7 * inv)
 
 
-def _install_fused_router(model):
-    tail_cfg = get_tail_skip_config()
+def _install_fused_router(model, tail_skip_mode: str | None = None):
+    tail_cfg = get_tail_skip_config(tail_skip_mode)
     text = getattr(model, "model", None)
     if text is not None:
         text._active_visit = -1
@@ -570,8 +570,8 @@ def _install_fast_text_forward(model):
     text.forward = types.MethodType(fast_forward, text)
 
 
-def install_fused_loop(model):
+def install_fused_loop(model, tail_skip_mode: str | None = None):
     """Install fused router top-k, fused decoder layers, and zero-copy preallocated block-stack forward."""
-    _install_fused_router(model)
+    _install_fused_router(model, tail_skip_mode=tail_skip_mode)
     _install_fused_decoder_layers(model)
     _install_fast_text_forward(model)

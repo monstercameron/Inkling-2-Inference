@@ -142,6 +142,36 @@ class TestDFlash2ConfigAndPaths(unittest.TestCase):
                 with patch.dict(os.environ, {"INKLING_MODELS_DIR": empty_tmp, "INKLING_DFLASH2_PATH": ""}, clear=False):
                     self.assertIsNone(resolve_dflash2_path(model_path=Path(empty_tmp) / "missing"))
 
+    def test_load_settings_speculative_and_turbo_validation(self):
+        from pydantic import ValidationError
+        from inkling_server.settings import LoadSettings
+
+        # Good defaults and explicit values
+        defaults = LoadSettings()
+        self.assertTrue(defaults.speculative_decoding)
+        self.assertEqual(defaults.draft_model_path, "")
+        self.assertEqual(defaults.turbo_mode, "off")
+
+        custom = LoadSettings(
+            speculative_decoding=False,
+            draft_model_path="/models/Inkling-2-Mini-DFlash2",
+            turbo_mode="turbo-max",
+        )
+        self.assertFalse(custom.speculative_decoding)
+        self.assertEqual(custom.draft_model_path, "/models/Inkling-2-Mini-DFlash2")
+        self.assertEqual(custom.turbo_mode, "turbo-max")
+
+        # Empty/None turbo_mode normalizes cleanly to "off" for backwards compatibility
+        legacy = LoadSettings.model_validate({"turbo_mode": "", "draft_model_path": None})
+        self.assertEqual(legacy.turbo_mode, "off")
+        self.assertEqual(legacy.draft_model_path, "")
+
+        # Negative paths: unsupported turbo_mode and overlong draft_model_path are rejected
+        with self.assertRaises(ValidationError):
+            LoadSettings(turbo_mode="turbo-ultra")
+        with self.assertRaises(ValidationError):
+            LoadSettings(draft_model_path="x" * 1001)
+
     @unittest.skipUnless(_HAS_TORCH, "torch not installed in lightweight CI")
     def test_tail_skip_presets(self):
         self.assertIsNone(get_tail_skip_config("off"))

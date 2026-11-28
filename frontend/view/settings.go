@@ -260,6 +260,29 @@ func modelPanel(p SettingsProps) ui.Node {
 			rangeField("set-gpu-frac", tr.T("settings.gpuFraction"), d.Load.GPUMemoryFraction, 0.1, 1, 0.05, tr.Num(d.Load.GPUMemoryFraction, 2),
 				func(v float64) { update(p, func(s *domain.Settings) { s.Load.GPUMemoryFraction = v }) }),
 		),
+		Check(CheckRowProps{
+			ID: "set-spec-decode", Icon: "sparkles",
+			Label: tr.T("settings.specDecode"), Desc: tr.T("settings.specDecodeDesc"),
+			Checked:  d.Load.SpeculativeDecoding,
+			OnChange: func(v bool) { update(p, func(s *domain.Settings) { s.Load.SpeculativeDecoding = v }) },
+		}),
+		Field("set-draft-path", tr.T("settings.draftModelPath"),
+			Input(ID("set-draft-path"), ClassStr("input mono"), Type("text"), Value(d.Load.DraftModelPath),
+				Attr("placeholder", tr.T("settings.draftModelPathPlaceholder")),
+				AriaDescribedBy("set-draft-path-hint"), Attr("spellcheck", "false"),
+				OnInput(func(e ui.Event) { update(p, func(s *domain.Settings) { s.Load.DraftModelPath = e.GetValue() }) })),
+			tr.T("settings.draftModelPathHint")),
+		WithKey(ui.CreateElement(RadioGroup, RadioGroupProps{
+			Name: "set-turbo-mode", Legend: tr.T("settings.turboMode"),
+			Value: pick(d.Load.TurboMode == "", "off", d.Load.TurboMode),
+			Options: []RadioOption{
+				{"off", tr.T("settings.turboOff"), "shield"},
+				{"turbo", tr.T("settings.turboOn"), "gauge"},
+				{"turbo-max", tr.T("settings.turboMax"), "sparkles"},
+			},
+			OnChange: func(v string) { update(p, func(s *domain.Settings) { s.Load.TurboMode = v }) },
+		}), "set-turbo-mode"),
+		P(ClassStr("hint"), tr.T("settings.turboHint")),
 		P(ClassStr("hint"), tr.T("settings.reloadHint")),
 	)
 }

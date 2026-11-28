@@ -75,6 +75,20 @@ class LoadSettings(BaseModel):
     model_path: str = str(MODEL_ROOT)
     context_length: int = Field(default=1048576, ge=512, le=1048576)
     gpu_memory_fraction: float = Field(default=1.0, gt=0, le=1)
+    speculative_decoding: bool = True
+    draft_model_path: str = Field(default="", max_length=1000)
+    turbo_mode: Literal["off", "turbo", "turbo-max"] = "off"
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_load_fields(cls, data):
+        if isinstance(data, dict):
+            data = dict(data)
+            if data.get("turbo_mode") in (None, ""):
+                data["turbo_mode"] = "off"
+            if data.get("draft_model_path") is None:
+                data["draft_model_path"] = ""
+        return data
 
 
 class GenerationSettings(BaseModel):

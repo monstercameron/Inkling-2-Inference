@@ -83,9 +83,11 @@ func NewMockBackend() *MockBackend {
 		modelState: "loaded",
 		settings: domain.Settings{
 			Load: domain.LoadSettings{
-				ModelPath:         "/models/inkling-2-mini",
-				ContextLength:     32768,
-				GPUMemoryFraction: 0.70,
+				ModelPath:           "/models/inkling-2-mini",
+				ContextLength:       32768,
+				GPUMemoryFraction:   0.70,
+				SpeculativeDecoding: true,
+				TurboMode:           "off",
 			},
 			Generation: domain.GenerationSettings{
 				SystemPrompt:      "You are Inkling, a helpful local assistant.",

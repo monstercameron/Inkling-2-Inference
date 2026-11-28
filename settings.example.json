@@ -2,7 +2,10 @@
   "load": {
     "model_path": "~/models/Inkling-2-Mini",
     "context_length": 1048576,
-    "gpu_memory_fraction": 1.0
+    "gpu_memory_fraction": 1.0,
+    "speculative_decoding": true,
+    "draft_model_path": "",
+    "turbo_mode": "off"
   },
   "generation": {
     "temperature": 1.0,

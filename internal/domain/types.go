@@ -37,9 +37,12 @@ type GenerationMetrics struct {
 }
 
 type LoadSettings struct {
-	ModelPath         string  `json:"model_path"`
-	ContextLength     int     `json:"context_length"`
-	GPUMemoryFraction float64 `json:"gpu_memory_fraction"`
+	ModelPath           string  `json:"model_path"`
+	ContextLength       int     `json:"context_length"`
+	GPUMemoryFraction   float64 `json:"gpu_memory_fraction"`
+	SpeculativeDecoding bool    `json:"speculative_decoding"`
+	DraftModelPath      string  `json:"draft_model_path"`
+	TurboMode           string  `json:"turbo_mode"`
 }
 
 type GenerationSettings struct {
